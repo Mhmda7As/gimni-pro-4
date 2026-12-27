@@ -21,11 +21,11 @@ class DailyDeskController extends Controller
 
     public function index()
     {
-        $today = Carbon::today();
+        $today = Carbon::today()->toDateString();
 
         // 1. جلب مواعيد اليوم فقط (النشطة وغير المؤرشفة وغير الملغاة)
         $appointments = Appointment::with(['patient', 'provider.specialty'])
-            ->whereDate('appointment_date', $today)
+            ->whereBetween('appointment_date', [$today, $today . ' 23:59:59'])
             ->where('is_archived', false)
             ->where('status', '!=', 'cancelled')
             ->orderBy('start_time')
@@ -52,7 +52,7 @@ class DailyDeskController extends Controller
 
         // 2. جلب الفترات المتاحة اليوم (available أو cooldown انتهى وقته)
         $availableSlots = TimeSlot::with('provider')
-            ->whereDate('date', $today)
+            ->whereBetween('date', [$today, $today . ' 23:59:59'])
             ->where(function ($query) {
                 $query->where('status', 'available')
                     ->orWhere(function ($q) {
@@ -61,7 +61,7 @@ class DailyDeskController extends Controller
                           ->where('available_at', '<=', now());
                     });
             })
-            ->whereTime('start_time', '>=', now()->format('H:i:s'))
+            ->where('start_time', '>=', now()->format('H:i:s'))
             ->orderBy('start_time')
             ->get()
             ->map(fn($slot) => [
@@ -211,13 +211,18 @@ class DailyDeskController extends Controller
 
         $cleanPhone = preg_replace('/\D+/', '', $data['phone']) ?: $data['phone'];
 
-        $patient = Patient::firstOrCreate(
-            ['phone_number' => $cleanPhone],
-            [
+        $patient = Patient::withTrashed()->where('phone_number', $cleanPhone)->first();
+        if ($patient) {
+            if ($patient->trashed()) {
+                $patient->restore();
+            }
+        } else {
+            $patient = Patient::create([
+                'phone_number'         => $cleanPhone,
                 'last_registered_name' => $data['name'],
                 'kvkk_accepted'        => true,
-            ]
-        );
+            ]);
+        }
 
         if (!$patient->kvkk_accepted || empty($patient->last_registered_name)) {
             $patient->update([

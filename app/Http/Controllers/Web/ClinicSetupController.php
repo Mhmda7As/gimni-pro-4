@@ -7,6 +7,7 @@ use App\Models\Provider;
 use App\Models\Specialty;
 use App\Services\AuditLoggerService;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 
 class ClinicSetupController extends Controller
 {
@@ -71,6 +72,31 @@ class ClinicSetupController extends Controller
 
         $statusText = $specialty->is_booking_enabled ? 'تفعيل' : 'إيقاف';
         return back()->with('success', "تم {$statusText} الحجز لتخصص ({$specialty->name}).");
+    }
+
+    /**
+     * حذف تخصص طبي (بشرط عدم ارتباطه بأي موظف/طبيب)
+     */
+    public function destroySpecialty(Specialty $specialty)
+    {
+        if ($specialty->providers()->exists()) {
+            return back()->with('error', "لا يمكن حذف تخصص ({$specialty->name}) لوجود أطباء أو وحدات مرتبطة به. يرجى حذفهم أولاً.");
+        }
+
+        $oldValues = $specialty->toArray();
+        $name = $specialty->name;
+
+        AuditLoggerService::log(
+            'specialty_deleted',
+            $specialty,
+            $oldValues,
+            null,
+            auth()->id()
+        );
+
+        $specialty->delete();
+
+        return back()->with('success', "تم حذف تخصص ({$name}) بنجاح.");
     }
 
     /**
@@ -147,5 +173,48 @@ class ClinicSetupController extends Controller
 
         $statusText = $provider->is_active ? 'تفعيل' : 'تعطيل';
         return back()->with('success', "تم {$statusText} حساب ({$provider->name}).");
+    }
+
+    /**
+     * حذف موظف / طبيب بأمان
+     */
+    public function destroyProvider(Provider $provider)
+    {
+        $hasUpcomingAppointments = $provider->appointments()
+            ->where('status', 'scheduled')
+            ->whereDate('appointment_date', '>=', now()->toDateString())
+            ->exists();
+
+        if ($hasUpcomingAppointments) {
+            return back()->with('error', "لا يمكن حذف ({$provider->name}) لوجود مواعيد قادمة نشطة لديه. يرجى إلغاؤها أولاً.");
+        }
+
+        if ($provider->appointments()->exists()) {
+            return back()->with('error', "لا يمكن حذف ({$provider->name}) نهائياً لوجود سجل مواعيد/فواتير سابقة مرتبطة به. يمكنك إيقاف تفعيله من زر الحالة بدلاً من الحذف.");
+        }
+
+        DB::transaction(function () use ($provider) {
+            $oldValues = $provider->toArray();
+
+            AuditLoggerService::log(
+                'provider_deleted',
+                $provider,
+                $oldValues,
+                null,
+                auth()->id()
+            );
+
+            $provider->timeSlots()->delete();
+            if (method_exists($provider, 'schedules')) {
+                $provider->schedules()->delete();
+            }
+            if (method_exists($provider, 'exceptions')) {
+                $provider->exceptions()->delete();
+            }
+
+            $provider->delete();
+        });
+
+        return back()->with('success', "تم حذف ({$provider->name}) من النظام بنجاح.");
     }
 }

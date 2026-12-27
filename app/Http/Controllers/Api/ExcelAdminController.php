@@ -8,6 +8,7 @@ use App\Models\Patient;
 use App\Models\Provider;
 use App\Models\ProviderSchedule;
 use App\Models\Specialty;
+use App\Services\AuditLoggerService;
 use Carbon\Carbon;
 use Illuminate\Http\Request;
 
@@ -18,31 +19,31 @@ class ExcelAdminController extends Controller
      */
     public function dashboardStats()
     {
-        $today = Carbon::today();
-        $monthStart = Carbon::now()->startOfMonth();
+        $today = Carbon::today()->toDateString();
+        $monthStart = Carbon::now()->startOfMonth()->toDateString();
 
         return response()->json([
             'status' => 'success',
             'data'   => [
                 [
                     'metric' => 'مواعيد اليوم',
-                    'value'  => Appointment::whereDate('appointment_date', $today)->count(),
+                    'value'  => Appointment::whereBetween('appointment_date', [$today, $today . ' 23:59:59'])->count(),
                 ],
                 [
                     'metric' => 'الحضور اليوم',
-                    'value'  => Appointment::whereDate('appointment_date', $today)->where('status', 'attended')->count(),
+                    'value'  => Appointment::whereBetween('appointment_date', [$today, $today . ' 23:59:59'])->where('status', 'attended')->count(),
                 ],
                 [
                     'metric' => 'عدم الحضور (No-Shows) هذا الشهر',
-                    'value'  => Appointment::whereDate('appointment_date', '>=', $monthStart)->where('status', 'no_show')->count(),
+                    'value'  => Appointment::where('appointment_date', '>=', $monthStart)->where('status', 'no_show')->count(),
                 ],
                 [
                     'metric' => 'إيرادات اليوم',
-                    'value'  => (float) Appointment::whereDate('appointment_date', $today)->sum('payment_amount'),
+                    'value'  => (float) Appointment::whereBetween('appointment_date', [$today, $today . ' 23:59:59'])->sum('payment_amount'),
                 ],
                 [
                     'metric' => 'إيرادات الشهر الحالي',
-                    'value'  => (float) Appointment::whereDate('appointment_date', '>=', $monthStart)->sum('payment_amount'),
+                    'value'  => (float) Appointment::where('appointment_date', '>=', $monthStart)->sum('payment_amount'),
                 ],
                 [
                     'metric' => 'المرضى المحظورون',
@@ -82,6 +83,14 @@ class ExcelAdminController extends Controller
             'is_booking_enabled' => $data['is_booking_enabled'] ?? true,
         ]);
 
+        AuditLoggerService::log(
+            'specialty_created',
+            $specialty,
+            null,
+            $specialty->toArray(),
+            $request->user()?->id
+        );
+
         return response()->json([
             'status' => 'success',
             'data'   => $specialty,
@@ -100,7 +109,16 @@ class ExcelAdminController extends Controller
             'is_booking_enabled' => 'sometimes|boolean',
         ]);
 
+        $oldValues = $specialty->toArray();
         $specialty->update($data);
+
+        AuditLoggerService::log(
+            'specialty_updated',
+            $specialty,
+            $oldValues,
+            $specialty->fresh()->toArray(),
+            $request->user()?->id
+        );
 
         return response()->json([
             'status' => 'success',
@@ -153,6 +171,14 @@ class ExcelAdminController extends Controller
             'is_active'    => $data['is_active'] ?? true,
         ]);
 
+        AuditLoggerService::log(
+            'provider_created',
+            $provider,
+            null,
+            $provider->toArray(),
+            $request->user()?->id
+        );
+
         return response()->json([
             'status' => 'success',
             'data'   => $provider,
@@ -174,7 +200,16 @@ class ExcelAdminController extends Controller
             'is_active'    => 'sometimes|boolean',
         ]);
 
+        $oldValues = $provider->toArray();
         $provider->update($data);
+
+        AuditLoggerService::log(
+            'provider_updated',
+            $provider,
+            $oldValues,
+            $provider->fresh()->toArray(),
+            $request->user()?->id
+        );
 
         return response()->json([
             'status' => 'success',
@@ -234,6 +269,14 @@ class ExcelAdminController extends Controller
             'exception_date'        => $data['exception_date'] ?? null,
         ]);
 
+        AuditLoggerService::log(
+            'schedule_created',
+            $schedule,
+            null,
+            $schedule->toArray(),
+            $request->user()?->id
+        );
+
         return response()->json([
             'status' => 'success',
             'data'   => $schedule,
@@ -243,9 +286,20 @@ class ExcelAdminController extends Controller
     /**
      * حذف فترة دوام
      */
-    public function deleteSchedule($id)
+    public function deleteSchedule(Request $request, $id)
     {
-        ProviderSchedule::findOrFail($id)->delete();
+        $schedule = ProviderSchedule::findOrFail($id);
+        $oldValues = $schedule->toArray();
+
+        AuditLoggerService::log(
+            'schedule_deleted',
+            $schedule,
+            $oldValues,
+            null,
+            $request->user()?->id
+        );
+
+        $schedule->delete();
 
         return response()->json([
             'status'  => 'success',

@@ -14,6 +14,7 @@ use Carbon\Carbon;
 use Carbon\CarbonPeriod;
 use DomainException;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 
 class ScheduleController extends Controller
 {
@@ -242,9 +243,12 @@ class ScheduleController extends Controller
     /**
      * تعديل خانة موعد واحدة عند النقر عليها في الشبكة (إغلاق / إعادة إتاحة / إلغاء حجز)
      */
-    public function updateSlot(Request $request, TimeSlot$slot)
+    /**
+     * تعديل خانة موعد واحدة عند النقر عليها في الشبكة (إغلاق / إعادة إتاحة / إلغاء حجز)
+     */
+    public function updateSlot(Request $request, TimeSlot $slot)
     {
-        $data =$request->validate([
+        $data = $request->validate([
             'action' => ['required', 'in:close_slot,make_available,cancel_booking'],
         ]);
 
@@ -254,33 +258,67 @@ class ScheduleController extends Controller
 
         try {
             if ($data['action'] === 'close_slot') {
-                if ($slot->status === 'booked') {
-                    return response()->json(['message' => 'هذه الفترة محجوزة لمريض، يرجى إلغاء الحجز أولاً.'], 422);
-                }
+                return DB::transaction(function () use ($slot) {
+                    $lockedSlot = TimeSlot::where('id', $slot->id)->lockForUpdate()->first();
+                    if (!$lockedSlot) {
+                        return response()->json(['message' => 'هذه الفترة مغلقة بالفعل.'], 422);
+                    }
 
-                $oldValues = $slot->toArray();$slot->delete(); // SoftDelete لإغلاق هذه الفترة ومنع حجزها
+                    $hasActiveAppointment = Appointment::where('time_slot_id', $lockedSlot->id)
+                        ->where('status', 'scheduled')
+                        ->exists();
 
-                AuditLoggerService::log('time_slot_closed', $slot,$oldValues, null, auth()->id());
+                    if ($lockedSlot->status === 'booked' || $hasActiveAppointment) {
+                        return response()->json(['message' => 'هذه الفترة محجوزة لمريض، يرجى إلغاء الحجز أولاً.'], 422);
+                    }
 
-                return response()->json(['message' => 'تم إغلاق الفترة وتحويلها إلى غير متاح.']);
+                    $oldValues = $lockedSlot->toArray();
+                    $lockedSlot->delete();
+
+                    AuditLoggerService::log('time_slot_closed', $lockedSlot, $oldValues, null, auth()->id());
+
+                    return response()->json(['message' => 'تم إغلاق الفترة وتحويلها إلى غير متاح.']);
+                });
             }
 
-            if ($data['action'] === 'make_available') {$oldValues = $slot->toArray();$slot->update([
-                    'status'       => 'available',
-                    'available_at' => null,
-                ]);
+            if ($data['action'] === 'make_available') {
+                return DB::transaction(function () use ($slot) {
+                    $lockedSlot = TimeSlot::where('id', $slot->id)->lockForUpdate()->first();
+                    if (!$lockedSlot) {
+                        return response()->json(['message' => 'الفترة غير موجودة أو مغلقة.'], 422);
+                    }
 
-                AuditLoggerService::log('time_slot_reopened', $slot, $oldValues,$slot->fresh()->toArray(), auth()->id());
+                    $hasActiveAppointment = Appointment::where('time_slot_id', $lockedSlot->id)
+                        ->where('status', 'scheduled')
+                        ->exists();
 
-                return response()->json(['message' => 'تمت إعادة إتاحة الفترة للحجز فوراً.']);
+                    if ($lockedSlot->status === 'booked' || $hasActiveAppointment) {
+                        return response()->json(['message' => 'لا يمكن تحويل فترة محجوزة لمريض إلى متاحة دون إلغاء الموعد أولاً.'], 422);
+                    }
+
+                    $oldValues = $lockedSlot->toArray();
+                    $lockedSlot->update([
+                        'status'       => 'available',
+                        'available_at' => null,
+                    ]);
+
+                    AuditLoggerService::log('time_slot_reopened', $lockedSlot, $oldValues, $lockedSlot->fresh()->toArray(), auth()->id());
+
+                    return response()->json(['message' => 'تمت إعادة إتاحة الفترة للحجز فوراً.']);
+                });
             }
 
             if ($data['action'] === 'cancel_booking') {
-                $appointment = Appointment::where('time_slot_id',$slot->id)
-                    ->where('status', 'scheduled')
-                    ->firstOrFail();
+                $appointment = DB::transaction(function () use ($slot) {
+                    $lockedSlot = TimeSlot::where('id', $slot->id)->lockForUpdate()->firstOrFail();
 
-                $this->bookingService->cancelAppointment($appointment->id,
+                    return Appointment::where('time_slot_id', $lockedSlot->id)
+                        ->where('status', 'scheduled')
+                        ->firstOrFail();
+                });
+
+                $this->bookingService->cancelAppointment(
+                    $appointment->id,
                     'إلغاء من شبكة مواعيد الطبيب',
                     auth()->id()
                 );

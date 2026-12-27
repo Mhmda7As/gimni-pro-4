@@ -9,10 +9,14 @@ use Illuminate\Support\Facades\Route;
 
 // Meta WhatsApp Cloud API Webhook
 Route::get('/whatsapp/webhook', [WhatsAppWebhookController::class, 'verify'])->name('whatsapp.webhook.verify');
-Route::post('/whatsapp/webhook', [WhatsAppWebhookController::class, 'handle'])->name('whatsapp.webhook.handle');
+Route::post('/whatsapp/webhook', [WhatsAppWebhookController::class, 'handle'])
+    ->middleware('throttle:whatsapp-webhook')
+    ->name('whatsapp.webhook.handle');
 
 // Sanctum API Authentication
-Route::post('/login', [AuthController::class, 'login'])->name('api.login');
+Route::post('/login', [AuthController::class, 'login'])
+    ->middleware('throttle:api-login')
+    ->name('api.login');
 Route::post('/logout', [AuthController::class, 'logout'])->middleware('auth:sanctum')->name('api.logout');
 
 Route::middleware(['auth:sanctum'])->prefix('excel')->group(function () {

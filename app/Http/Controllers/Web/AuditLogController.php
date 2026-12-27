@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Web;
 use App\Http\Controllers\Controller;
 use App\Models\AuditLog;
 use App\Models\User;
+use Carbon\Carbon;
 use Illuminate\Http\Request;
 
 class AuditLogController extends Controller
@@ -26,11 +27,11 @@ class AuditLogController extends Controller
         }
 
         if ($dateFrom = $request->input('date_from')) {
-            $query->whereDate('created_at', '>=', $dateFrom);
+            $query->where('created_at', '>=', Carbon::parse($dateFrom)->startOfDay());
         }
 
         if ($dateTo = $request->input('date_to')) {
-            $query->whereDate('created_at', '<=', $dateTo);
+            $query->where('created_at', '<=', Carbon::parse($dateTo)->endOfDay());
         }
 
         $logs = $query->paginate(30)->withQueryString();

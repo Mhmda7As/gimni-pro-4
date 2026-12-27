@@ -6,6 +6,13 @@
 @section('content')
 <div class="space-y-8">
 
+    @if(session('error'))
+        <div class="p-4 rounded-xl bg-red-50 border border-red-200 text-red-800 text-sm font-bold flex items-center gap-2">
+            <i data-lucide="alert-circle" class="w-5 h-5 text-red-600 shrink-0"></i>
+            <span>{{ session('error') }}</span>
+        </div>
+    @endif
+
     <!-- ===================================================================== -->
     <!-- القسم الأول (في الأعلى): إدارة التخصصات الطبية                         -->
     <!-- ===================================================================== -->
@@ -16,7 +23,7 @@
                     <i data-lucide="layers" class="w-5 h-5 text-teal-700"></i>
                     <span>1. التخصصات الطبية والأقسام ({{ $specialties->count() }})</span>
                 </h3>
-                <p class="text-xs text-slate-500 mt-0.5">أضف التخصصات أو أوقف الحجز مؤقتاً عن أي تخصص.</p>
+                <p class="text-xs text-slate-500 mt-0.5">أضف التخصصات، أوقف الحجز مؤقتاً، أو احذف التخصصات غير المرتبطة بكادر.</p>
             </div>
 
             <!-- نموذج إضافة تخصص جديد -->
@@ -45,15 +52,27 @@
                                 </div>
                             </div>
 
-                            <form method="POST" action="{{ route('setup.specialties.toggle', $specialty) }}">
-                                @csrf
-                                @method('PATCH')
-                                <button type="submit"
-                                        class="px-3 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer flex items-center gap-1.5 {{ $specialty->is_booking_enabled ? 'bg-emerald-100 text-emerald-800 hover:bg-emerald-200' : 'bg-red-100 text-red-700 hover:bg-red-200' }}">
-                                    <span class="w-2 h-2 rounded-full {{ $specialty->is_booking_enabled ? 'bg-emerald-600' : 'bg-red-600' }}"></span>
-                                    <span>{{ $specialty->is_booking_enabled ? 'الحجز مفعّل' : 'الحجز متوقف' }}</span>
-                                </button>
-                            </form>
+                            <div class="flex items-center gap-1.5">
+                                <form method="POST" action="{{ route('setup.specialties.toggle', $specialty) }}">
+                                    @csrf
+                                    @method('PATCH')
+                                    <button type="submit"
+                                            class="px-3 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer flex items-center gap-1.5 {{ $specialty->is_booking_enabled ? 'bg-emerald-100 text-emerald-800 hover:bg-emerald-200' : 'bg-red-100 text-red-700 hover:bg-red-200' }}">
+                                        <span class="w-2 h-2 rounded-full {{ $specialty->is_booking_enabled ? 'bg-emerald-600' : 'bg-red-600' }}"></span>
+                                        <span>{{ $specialty->is_booking_enabled ? 'الحجز مفعّل' : 'الحجز متوقف' }}</span>
+                                    </button>
+                                </form>
+
+                                <form method="POST" action="{{ route('setup.specialties.destroy', $specialty) }}"
+                                      onsubmit="return confirm('هل أنت متأكد من حذف تخصص ({{ $specialty->name }})؟');">
+                                    @csrf
+                                    @method('DELETE')
+                                    <button type="submit" title="حذف التخصص"
+                                            class="p-1.5 rounded-lg text-red-600 hover:bg-red-100 transition cursor-pointer">
+                                        <i data-lucide="trash-2" class="w-4 h-4"></i>
+                                    </button>
+                                </form>
+                            </div>
                         </div>
                     @endforeach
                 </div>
@@ -127,6 +146,7 @@
                         <th class="py-3.5 px-4">التخصص</th>
                         <th class="py-3.5 px-4">التكرار الأسبوعي</th>
                         <th class="py-3.5 px-4">الحالة في الحجز</th>
+                        <th class="py-3.5 px-4 text-center">إجراءات</th>
                     </tr>
                 </thead>
                 <tbody class="divide-y divide-slate-100 text-sm">
@@ -167,10 +187,22 @@
                                     </button>
                                 </form>
                             </td>
+                            <td class="py-3 px-4 text-center">
+                                <form method="POST" action="{{ route('setup.providers.destroy', $provider) }}"
+                                      onsubmit="return confirm('هل أنت متأكد من حذف ({{ $provider->name }})؟ سيتم حذف جداول مواعيده غير المحجوزة أيضاً.');">
+                                    @csrf
+                                    @method('DELETE')
+                                    <button type="submit" title="حذف من النظام"
+                                            class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-bold text-red-600 hover:bg-red-100 transition cursor-pointer">
+                                        <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>
+                                        <span>حذف</span>
+                                    </button>
+                                </form>
+                            </td>
                         </tr>
                     @empty
                         <tr>
-                            <td colspan="5" class="py-8 text-center text-slate-500">
+                            <td colspan="6" class="py-8 text-center text-slate-500">
                                 لا يوجد أطباء أو أقسام تشخيصية مسجلة بعد.
                             </td>
                         </tr>

@@ -18,11 +18,19 @@ class FinanceController extends Controller
 
         $query = $this->buildFinanceQuery($request, $month, $year);
 
-        $totalRevenue = (clone $query)->sum('payment_amount');
-        $paidVisitsCount = (clone $query)->where('payment_amount', '>', 0)->count();
-        $totalVisitsCount = (clone $query)->count();
+        $stats = (clone $query)
+            ->selectRaw('COALESCE(SUM(payment_amount), 0) as total_revenue, SUM(CASE WHEN payment_amount > 0 THEN 1 ELSE 0 END) as paid_visits, COUNT(*) as total_visits')
+            ->first();
 
-        $appointments = $query->paginate(25)->withQueryString();
+        $totalRevenue = (float) ($stats->total_revenue ?? 0);
+        $paidVisitsCount = (int) ($stats->paid_visits ?? 0);
+        $totalVisitsCount = (int) ($stats->total_visits ?? 0);
+
+        $appointments = $query->with(['patient', 'provider.specialty'])
+            ->orderByDesc('appointment_date')
+            ->orderByDesc('start_time')
+            ->paginate(25)
+            ->withQueryString();
 
         // تعمية بيانات المرضى في السيرفر قبل إرسالها للواجهة
         $appointments->getCollection()->transform(function ($apt) {
@@ -54,7 +62,10 @@ class FinanceController extends Controller
         $month = $request->input('month', now()->month);
         $year = $request->input('year', now()->year);
 
-        $appointments = $this->buildFinanceQuery($request, $month, $year)->get();
+        $query = $this->buildFinanceQuery($request, $month, $year)
+            ->with(['patient', 'provider.specialty'])
+            ->orderByDesc('appointment_date')
+            ->orderByDesc('start_time');
 
         $fileName = "finance_report_{$year}_{$month}.csv";
 
@@ -66,7 +77,7 @@ class FinanceController extends Controller
             'Expires'             => '0',
         ];
 
-        $callback = function () use ($appointments) {
+        $callback = function () use ($query) {
             $file = fopen('php://output', 'w');
             fwrite($file, "\xEF\xBB\xBF");
 
@@ -81,18 +92,20 @@ class FinanceController extends Controller
                 'المبلغ المدفوع',
             ]);
 
-            foreach ($appointments as $apt) {
-                fputcsv($file, [
-                    $apt->id,
-                    Carbon::parse($apt->appointment_date)->format('Y-m-d'),
-                    $this->sanitizeCsvCell($this->maskName($apt->patient->last_registered_name ?? '')),
-                    $this->sanitizeCsvCell($this->maskPhone($apt->patient->phone_number ?? '')),
-                    $this->sanitizeCsvCell($apt->provider->specialty->name ?? ''),
-                    $this->sanitizeCsvCell($apt->provider->name ?? ''),
-                    $apt->status === 'attended' ? 'حضر' : $apt->status,
-                    number_format((float) $apt->payment_amount, 2, '.', ''),
-                ]);
-            }
+            $query->chunk(200, function ($appointments) use ($file) {
+                foreach ($appointments as $apt) {
+                    fputcsv($file, [
+                        $apt->id,
+                        Carbon::parse($apt->appointment_date)->format('Y-m-d'),
+                        $this->sanitizeCsvCell($this->maskName($apt->patient->last_registered_name ?? '')),
+                        $this->sanitizeCsvCell($this->maskPhone($apt->patient->phone_number ?? '')),
+                        $this->sanitizeCsvCell($apt->provider->specialty->name ?? ''),
+                        $this->sanitizeCsvCell($apt->provider->name ?? ''),
+                        $apt->status === 'attended' ? 'حضر' : $apt->status,
+                        number_format((float) $apt->payment_amount, 2, '.', ''),
+                    ]);
+                }
+            });
 
             fclose($file);
         };
@@ -102,14 +115,20 @@ class FinanceController extends Controller
 
     private function buildFinanceQuery(Request $request, $month, $year)
     {
-        $query = Appointment::with(['patient', 'provider.specialty'])
+        $query = Appointment::query()
             ->where('status', '!=', 'cancelled');
 
         if ($year && $year !== 'all') {
-            $query->whereYear('appointment_date', (int) $year);
-        }
-
-        if ($month && $month !== 'all') {
+            $y = (int) $year;
+            if ($month && $month !== 'all') {
+                $m = max(1, min(12, (int) $month));
+                $start = Carbon::create($y, $m, 1)->startOfMonth()->toDateString();
+                $end = Carbon::create($y, $m, 1)->endOfMonth()->toDateString() . ' 23:59:59';
+                $query->whereBetween('appointment_date', [$start, $end]);
+            } else {
+                $query->whereBetween('appointment_date', ["{$y}-01-01", "{$y}-12-31 23:59:59"]);
+            }
+        } elseif ($month && $month !== 'all') {
             $query->whereMonth('appointment_date', (int) $month);
         }
 

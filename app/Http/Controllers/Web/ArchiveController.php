@@ -14,17 +14,23 @@ class ArchiveController extends Controller
     {
         $query = $this->buildArchiveQuery($request);
 
-        $appointments = $query->paginate(25)->withQueryString();
+        $totalAmount = (clone $query)->sum('payment_amount');
+        $appointments = $query->with(['patient', 'provider.specialty'])
+            ->orderByDesc('appointment_date')
+            ->orderByDesc('start_time')
+            ->paginate(25)
+            ->withQueryString();
         $providers = Provider::with('specialty')->orderBy('name')->get();
-
-        $totalAmount = (clone $this->buildArchiveQuery($request))->sum('payment_amount');
 
         return view('archive.index', compact('appointments', 'providers', 'totalAmount'));
     }
 
     public function export(Request $request)
     {
-        $appointments = $this->buildArchiveQuery($request)->get();
+        $query = $this->buildArchiveQuery($request)
+            ->with(['patient', 'provider.specialty'])
+            ->orderByDesc('appointment_date')
+            ->orderByDesc('start_time');
 
         $fileName = 'archive_appointments_' . now()->format('Y-m-d_H-i') . '.csv';
 
@@ -43,7 +49,7 @@ class ArchiveController extends Controller
             'no_show'   => 'لم يحضر',
         ];
 
-        $callback = function () use ($appointments, $statusLabels) {
+        $callback = function () use ($query, $statusLabels) {
             $file = fopen('php://output', 'w');
             fwrite($file, "\xEF\xBB\xBF");
 
@@ -60,20 +66,22 @@ class ArchiveController extends Controller
                 'ملاحظات',
             ]);
 
-            foreach ($appointments as $apt) {
-                fputcsv($file, [
-                    $apt->id,
-                    Carbon::parse($apt->appointment_date)->format('Y-m-d'),
-                    Carbon::parse($apt->start_time)->format('H:i'),
-                    $this->sanitizeCsvCell($apt->patient->last_registered_name ?? 'غير محدد'),
-                    $this->sanitizeCsvCell($apt->patient->phone_number ?? ''),
-                    $this->sanitizeCsvCell($apt->provider->name ?? 'غير محدد'),
-                    $this->sanitizeCsvCell($apt->provider->specialty->name ?? ''),
-                    $statusLabels[$apt->status] ?? $apt->status,
-                    number_format((float) $apt->payment_amount, 2, '.', ''),
-                    $this->sanitizeCsvCell($apt->notes ?? ''),
-                ]);
-            }
+            $query->chunk(200, function ($appointments) use ($file, $statusLabels) {
+                foreach ($appointments as $apt) {
+                    fputcsv($file, [
+                        $apt->id,
+                        Carbon::parse($apt->appointment_date)->format('Y-m-d'),
+                        Carbon::parse($apt->start_time)->format('H:i'),
+                        $this->sanitizeCsvCell($apt->patient->last_registered_name ?? 'غير محدد'),
+                        $this->sanitizeCsvCell($apt->patient->phone_number ?? ''),
+                        $this->sanitizeCsvCell($apt->provider->name ?? 'غير محدد'),
+                        $this->sanitizeCsvCell($apt->provider->specialty->name ?? ''),
+                        $statusLabels[$apt->status] ?? $apt->status,
+                        number_format((float) $apt->payment_amount, 2, '.', ''),
+                        $this->sanitizeCsvCell($apt->notes ?? ''),
+                    ]);
+                }
+            });
 
             fclose($file);
         };
@@ -83,11 +91,11 @@ class ArchiveController extends Controller
 
     private function buildArchiveQuery(Request $request)
     {
-        $today = Carbon::today();
+        $today = Carbon::today()->toDateString();
 
-        $query = Appointment::with(['patient', 'provider.specialty'])
+        $query = Appointment::query()
             ->where(function ($q) use ($today) {
-                $q->whereDate('appointment_date', '<', $today)
+                $q->where('appointment_date', '<', $today)
                   ->orWhere('is_archived', true);
             });
 
@@ -107,14 +115,14 @@ class ArchiveController extends Controller
         }
 
         if ($dateFrom = $request->input('date_from')) {
-            $query->whereDate('appointment_date', '>=', $dateFrom);
+            $query->where('appointment_date', '>=', $dateFrom);
         }
 
         if ($dateTo = $request->input('date_to')) {
-            $query->whereDate('appointment_date', '<=', $dateTo);
+            $query->where('appointment_date', '<=', $dateTo . ' 23:59:59');
         }
 
-        return $query->orderByDesc('appointment_date')->orderByDesc('start_time');
+        return $query;
     }
 
     private function sanitizeCsvCell(string $value): string

@@ -8,12 +8,20 @@ use App\Models\Provider;
 use App\Models\Setting;
 use App\Models\Specialty;
 use App\Models\TimeSlot;
+use App\Models\WhatsappProcessedMessage;
 use App\Models\WhatsappSession;
 use Carbon\Carbon;
 use DomainException;
+use Illuminate\Database\QueryException;
+use Illuminate\Database\UniqueConstraintViolationException;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 
 class WhatsAppBotEngine
 {
+    /** @var array<int, array<string, mixed>> */
+    private array $outbox = [];
+
     public function __construct(
         private readonly WhatsAppCloudService $whatsapp,
         private readonly BookingService $bookingService
@@ -22,7 +30,7 @@ class WhatsAppBotEngine
     /**
      * Entry point for every incoming WhatsApp message or interactive reply.
      */
-    public function handleIncoming(string $phoneNumber, string $inputId, string $inputText): void
+    public function handleIncoming(string $phoneNumber, string $inputId, string $inputText, ?string $wamid = null): void
     {
         $cleanPhone = preg_replace('/\D+/', '', $phoneNumber);
         $clinicName = Setting::getValue('clinic_name', 'العيادة الطبية');
@@ -37,10 +45,7 @@ class WhatsAppBotEngine
         }
 
         // 2. Find or initialize Patient & Check Ban Status
-        $patient = Patient::firstOrCreate(
-            ['phone_number' => $cleanPhone],
-            ['kvkk_accepted' => false]
-        );
+        $patient = $this->firstOrCreatePatient($cleanPhone);
 
         if ($patient->isCurrentlyBanned()) {
             $untilMsg = $patient->banned_until
@@ -53,34 +58,154 @@ class WhatsAppBotEngine
             return;
         }
 
-        // 3. Load or initialize Session
-        $session = WhatsappSession::firstOrCreate(
-            ['phone_number' => $cleanPhone],
-            ['current_step' => 'MAIN_MENU', 'payload' => []]
-        );
+        // Ensure session row exists before acquiring row-level lock
+        $this->ensureSessionExists($cleanPhone);
 
-        // Global reset keywords
-        $normalizedText = mb_strtolower(trim($inputText));
-        if (in_array($normalizedText, ['0', 'menu', 'القائمة', 'الغاء', 'إلغاء', 'بداية'], true) || $inputId === 'GO_MAIN_MENU') {
-            $this->sendMainMenu($cleanPhone, $clinicName, $session);
-            return;
+        // 3. Short transaction with atomic wamid idempotency & pessimistic row lock on the session row.
+        // External Meta API calls are queued in $this->outbox and dispatched AFTER commit.
+        $messagesToSend = DB::transaction(function () use ($cleanPhone, $inputId, $inputText, $clinicName, $wamid) {
+            $this->outbox = [];
+
+            if ($wamid !== null && $wamid !== '') {
+                try {
+                    WhatsappProcessedMessage::create([
+                        'wamid' => $wamid,
+                        'phone_number' => $cleanPhone,
+                        'status' => 'processed',
+                        'processed_at' => now(),
+                    ]);
+                } catch (UniqueConstraintViolationException $e) {
+                    Log::info('Duplicate WhatsApp wamid skipped.', ['wamid' => $wamid]);
+                    return [];
+                } catch (QueryException $e) {
+                    $sqlState = $e->errorInfo[0] ?? $e->getCode();
+                    $driverCode = $e->errorInfo[1] ?? null;
+                    if (in_array((string) $sqlState, ['23000', '23505'], true) || in_array((int) $driverCode, [1062, 19], true)) {
+                        Log::info('Duplicate WhatsApp wamid skipped.', ['wamid' => $wamid]);
+                        return [];
+                    }
+                    throw $e;
+                }
+            }
+
+            $patient = Patient::where('phone_number', $cleanPhone)->lockForUpdate()->firstOrFail();
+            $session = WhatsappSession::where('phone_number', $cleanPhone)->lockForUpdate()->firstOrFail();
+
+            // Global reset keywords or button
+            $normalizedText = mb_strtolower(trim($inputText));
+            if (in_array($normalizedText, ['0', 'menu', 'القائمة', 'الغاء', 'إلغاء', 'بداية'], true) || $inputId === 'GO_MAIN_MENU') {
+                $this->sendMainMenu($cleanPhone, $clinicName, $session);
+                return $this->outbox;
+            }
+
+            // 4. Route based on current state machine step
+            match ($session->current_step) {
+                'MAIN_MENU' => $this->handleMainMenu($cleanPhone, $inputId, $patient, $session, $clinicName),
+                'KVKK_CONSENT' => $this->handleKvkkConsent($cleanPhone, $inputId, $patient, $session),
+                'SELECT_SPECIALTY' => $this->handleSpecialtySelection($cleanPhone, $inputId, $patient, $session, $clinicName),
+                'SELECT_PROVIDER' => $this->handleProviderSelection($cleanPhone, $inputId, $session),
+                'SELECT_DATE' => $this->handleDateSelection($cleanPhone, $inputId, $session),
+                'SELECT_PERIOD' => $this->handlePeriodSelection($cleanPhone, $inputId, $session),
+                'SELECT_SLOT' => $this->handleSlotSelection($cleanPhone, $inputId, $patient, $session),
+                'CONFIRM_EXISTING_NAME' => $this->handleExistingNameChoice($cleanPhone, $inputId, $patient, $session),
+                'ENTER_NEW_NAME' => $this->handleNewNameInput($cleanPhone, $inputText, $patient, $session),
+                'CONFIRM_BOOKING' => $this->handleBookingConfirmation($cleanPhone, $inputId, $patient, $session, $clinicName),
+                'MY_APPOINTMENTS' => $this->handleCancelAppointmentSelection($cleanPhone, $inputId, $patient, $session, $clinicName),
+                'CONFIRM_CANCEL' => $this->handleCancelConfirmation($cleanPhone, $inputId, $patient, $session, $clinicName),
+                default => $this->sendMainMenu($cleanPhone, $clinicName, $session),
+            };
+
+            return $this->outbox;
+        });
+
+        // Dispatch queued Meta Cloud API calls strictly outside the DB transaction
+        try {
+            $this->flushOutbox($messagesToSend);
+        } catch (\Throwable $e) {
+            if ($wamid !== null && $wamid !== '') {
+                WhatsappProcessedMessage::where('wamid', $wamid)->delete();
+            }
+            throw $e;
+        }
+    }
+
+    private function firstOrCreatePatient(string $cleanPhone): Patient
+    {
+        $existing = Patient::withTrashed()->where('phone_number', $cleanPhone)->first();
+        if ($existing) {
+            if ($existing->trashed()) {
+                $existing->restore();
+            }
+            return $existing;
         }
 
-        // 4. Route based on current state machine step
-        match ($session->current_step) {
-            'MAIN_MENU' => $this->handleMainMenu($cleanPhone, $inputId, $patient, $session, $clinicName),
-            'KVKK_CONSENT' => $this->handleKvkkConsent($cleanPhone, $inputId, $patient, $session),
-            'SELECT_SPECIALTY' => $this->handleSpecialtySelection($cleanPhone, $inputId, $session),
-            'SELECT_PROVIDER' => $this->handleProviderSelection($cleanPhone, $inputId, $session),
-            'SELECT_DATE' => $this->handleDateSelection($cleanPhone, $inputId, $session),
-            'SELECT_SLOT' => $this->handleSlotSelection($cleanPhone, $inputId, $patient, $session),
-            'CONFIRM_EXISTING_NAME' => $this->handleExistingNameChoice($cleanPhone, $inputId, $patient, $session),
-            'ENTER_NEW_NAME' => $this->handleNewNameInput($cleanPhone, $inputText, $patient, $session),
-            'CONFIRM_BOOKING' => $this->handleBookingConfirmation($cleanPhone, $inputId, $patient, $session, $clinicName),
-            'MY_APPOINTMENTS' => $this->handleCancelAppointmentSelection($cleanPhone, $inputId, $patient, $session, $clinicName),
-            'CONFIRM_CANCEL' => $this->handleCancelConfirmation($cleanPhone, $inputId, $patient, $session, $clinicName),
-            default => $this->sendMainMenu($cleanPhone, $clinicName, $session),
-        };
+        try {
+            return Patient::create([
+                'phone_number' => $cleanPhone,
+                'kvkk_accepted' => false,
+            ]);
+        } catch (QueryException $e) {
+            $existing = Patient::withTrashed()->where('phone_number', $cleanPhone)->firstOrFail();
+            if ($existing->trashed()) {
+                $existing->restore();
+            }
+            return $existing;
+        }
+    }
+
+    private function ensureSessionExists(string $cleanPhone): void
+    {
+        try {
+            WhatsappSession::firstOrCreate(
+                ['phone_number' => $cleanPhone],
+                ['current_step' => 'MAIN_MENU', 'payload' => []]
+            );
+        } catch (QueryException $e) {
+            // Concurrent first-time message already created the session row
+        }
+    }
+
+    private function queueText(string $to, string $body): void
+    {
+        $this->outbox[] = [
+            'type' => 'text',
+            'to' => $to,
+            'body' => $body,
+        ];
+    }
+
+    private function queueButtons(string $to, string $body, array $buttons, ?string $header = null): void
+    {
+        $this->outbox[] = [
+            'type' => 'buttons',
+            'to' => $to,
+            'body' => $body,
+            'buttons' => $buttons,
+            'header' => $header,
+        ];
+    }
+
+    private function queueList(string $to, string $body, string $buttonText, string $sectionTitle, array $rows): void
+    {
+        $this->outbox[] = [
+            'type' => 'list',
+            'to' => $to,
+            'body' => $body,
+            'buttonText' => $buttonText,
+            'sectionTitle' => $sectionTitle,
+            'rows' => $rows,
+        ];
+    }
+
+    private function flushOutbox(array $messages): void
+    {
+        foreach ($messages as $msg) {
+            match ($msg['type']) {
+                'text' => $this->whatsapp->sendText($msg['to'], $msg['body']),
+                'buttons' => $this->whatsapp->sendButtons($msg['to'], $msg['body'], $msg['buttons'], $msg['header']),
+                'list' => $this->whatsapp->sendList($msg['to'], $msg['body'], $msg['buttonText'], $msg['sectionTitle'], $msg['rows']),
+            };
+        }
     }
 
     private function sendMainMenu(string $phone, string $clinicName, WhatsappSession $session): void
@@ -90,7 +215,7 @@ class WhatsAppBotEngine
             'payload' => [],
         ]);
 
-        $this->whatsapp->sendButtons(
+        $this->queueButtons(
             $phone,
             "أهلاً بك في *{$clinicName}*.\nيرجى اختيار الخدمة المطلوبة:\n(يمكنك إرسال 0 في أي وقت للعودة للقائمة الرئيسية)",
             [
@@ -106,12 +231,12 @@ class WhatsAppBotEngine
         if ($inputId === 'ACT_BOOK') {
             if (!$patient->kvkk_accepted) {
                 $session->update(['current_step' => 'KVKK_CONSENT']);
-                $this->whatsapp->sendButtons(
+                $this->queueButtons(
                     $phone,
                     "قبل المتابعة، يرجى الموافقة على سياسة حماية البيانات الشخصية (KVKK) الخاصة بالعيادة لاستخدام بياناتك في تنظيم المواعيد الطبية.",
                     [
                         ['id' => 'KVKK_YES', 'title' => 'أوافق وأتابع'],
-                        ['id' => 'GO_MAIN_MENU', 'title' => 'لا أوافق'],
+                        ['id' => 'GO_MAIN_MENU', 'title' => 'إلغاء / الرئيسية'],
                     ],
                     'موافقة KVKK'
                 );
@@ -138,16 +263,16 @@ class WhatsAppBotEngine
             return;
         }
 
-        $this->whatsapp->sendText($phone, "عذراً، لا يمكن إتمام الحجز الإلكتروني دون الموافقة على سياسة حماية البيانات (KVKK).");
+        $this->queueText($phone, "عذراً، لا يمكن إتمام الحجز الإلكتروني دون الموافقة على سياسة حماية البيانات (KVKK).");
         $session->update(['current_step' => 'MAIN_MENU']);
     }
 
     private function promptSpecialties(string $phone, WhatsappSession $session): void
     {
-        $specialties = Specialty::where('is_booking_enabled', true)->get();
+        $specialties = Specialty::where('is_booking_enabled', true)->limit(9)->get();
 
         if ($specialties->isEmpty()) {
-            $this->whatsapp->sendText($phone, "عذراً، لا توجد تخصصات متاحة للحجز حالياً.");
+            $this->queueText($phone, "عذراً، لا توجد تخصصات متاحة للحجز حالياً.");
             $session->update(['current_step' => 'MAIN_MENU']);
             return;
         }
@@ -157,9 +282,15 @@ class WhatsAppBotEngine
             'title' => $s->name,
         ])->toArray();
 
+        $rows[] = [
+            'id' => 'GO_MAIN_MENU',
+            'title' => '❌ إلغاء والعودة للرئيسية',
+            'description' => 'الرجوع إلى القائمة الرئيسية',
+        ];
+
         $session->update(['current_step' => 'SELECT_SPECIALTY']);
 
-        $this->whatsapp->sendList(
+        $this->queueList(
             $phone,
             "يرجى اختيار القسم أو التخصص المطلوب:",
             "عرض التخصصات",
@@ -168,7 +299,7 @@ class WhatsAppBotEngine
         );
     }
 
-    private function handleSpecialtySelection(string $phone, string $inputId, WhatsappSession $session): void
+    private function handleSpecialtySelection(string $phone, string $inputId, Patient $patient, WhatsappSession $session, string $clinicName): void
     {
         if (!str_starts_with($inputId, 'SPEC_')) {
             $this->promptSpecialties($phone, $session);
@@ -181,17 +312,46 @@ class WhatsAppBotEngine
             ->first();
 
         if (!$specialty) {
-            $this->whatsapp->sendText($phone, "عذراً، الحجز لهذا التخصص غير متاح حالياً.");
+            $this->queueText($phone, "عذراً، الحجز لهذا التخصص غير متاح حالياً.");
             $this->promptSpecialties($phone, $session);
+            return;
+        }
+
+        // Prevent booking a second active appointment in the same department/specialty
+        $existingAppointment = $this->bookingService->getActiveSpecialtyAppointment($patient->id, $specialtyId);
+        if ($existingAppointment) {
+            $docName = trim(($existingAppointment->provider?->title ? $existingAppointment->provider->title . ' ' : '') . ($existingAppointment->provider?->name ?? ''));
+            $dateStr = $existingAppointment->appointment_date->toDateString();
+            $timeStr = substr($existingAppointment->start_time, 0, 5);
+
+            $session->update([
+                'current_step' => 'MAIN_MENU',
+                'payload' => [],
+            ]);
+
+            $this->queueButtons(
+                $phone,
+                "⚠️ لديك موعد نشط مسبقاً في قسم *{$specialty->name}*:\n"
+                . "• الطبيب: {$docName}\n"
+                . "• التاريخ: {$dateStr}\n"
+                . "• الساعة: {$timeStr}\n\n"
+                . "لا يمكن حجز أكثر من موعد واحد في نفس القسم قبل انتهاء الموعد الحالي أو إلغائه.",
+                [
+                    ['id' => 'ACT_MY_APTS', 'title' => 'إلغاء موعدي الحالي'],
+                    ['id' => 'GO_MAIN_MENU', 'title' => 'القائمة الرئيسية'],
+                ],
+                'تنبيه حجز مكرر'
+            );
             return;
         }
 
         $providers = Provider::where('specialty_id', $specialtyId)
             ->where('is_active', true)
+            ->limit(9)
             ->get();
 
         if ($providers->isEmpty()) {
-            $this->whatsapp->sendText($phone, "عذراً، لا يوجد أطباء متاحون في هذا التخصص حالياً.");
+            $this->queueText($phone, "عذراً، لا يوجد أطباء متاحون في هذا التخصص حالياً.");
             $this->promptSpecialties($phone, $session);
             return;
         }
@@ -206,12 +366,18 @@ class WhatsAppBotEngine
             },
         ])->toArray();
 
+        $rows[] = [
+            'id' => 'GO_MAIN_MENU',
+            'title' => '❌ إلغاء والعودة للرئيسية',
+            'description' => 'الرجوع إلى القائمة الرئيسية',
+        ];
+
         $session->update([
             'current_step' => 'SELECT_PROVIDER',
             'payload' => ['specialty_id' => $specialtyId],
         ]);
 
-        $this->whatsapp->sendList(
+        $this->queueList(
             $phone,
             "يرجى اختيار الطبيب أو الوحدة:",
             "عرض القائمة",
@@ -228,18 +394,22 @@ class WhatsAppBotEngine
         }
 
         $providerId = (int) str_replace('PROV_', '', $inputId);
+        $this->promptAvailableDates($phone, $providerId, $session);
+    }
+
+    private function promptAvailableDates(string $phone, int $providerId, WhatsappSession $session): void
+    {
         $today = now()->toDateString();
         $endDate = now()->addDays(6)->toDateString();
 
-        // Fetch next 7 days that actually have future bookable slots
         $availableDates = TimeSlot::where('provider_id', $providerId)
-            ->whereDate('date', '>=', $today)
-            ->whereDate('date', '<=', $endDate)
+            ->where('date', '>=', $today)
+            ->where('date', '<=', $endDate . ' 23:59:59')
             ->bookable()
             ->where(function ($q) use ($today) {
-                $q->whereDate('date', '>', $today)
+                $q->where('date', '>', $today . ' 23:59:59')
                   ->orWhere(function ($sub) use ($today) {
-                      $sub->whereDate('date', '=', $today)
+                      $sub->whereBetween('date', [$today, $today . ' 23:59:59'])
                           ->where('start_time', '>', now()->format('H:i:s'));
                   });
             })
@@ -250,7 +420,7 @@ class WhatsAppBotEngine
             ->pluck('date');
 
         if ($availableDates->isEmpty()) {
-            $this->whatsapp->sendText($phone, "عذراً، لا توجد مواعيد شاغرة لهذا الطبيب في الأيام القادمة.");
+            $this->queueText($phone, "عذراً، لا توجد مواعيد شاغرة لهذا الطبيب في الأيام القادمة.");
             $this->promptSpecialties($phone, $session);
             return;
         }
@@ -265,15 +435,22 @@ class WhatsAppBotEngine
             ];
         })->toArray();
 
+        $rows[] = [
+            'id' => 'GO_MAIN_MENU',
+            'title' => '❌ إلغاء والعودة للرئيسية',
+            'description' => 'الرجوع إلى القائمة الرئيسية',
+        ];
+
         $payload = $session->payload ?? [];
         $payload['provider_id'] = $providerId;
+        unset($payload['selected_date'], $payload['selected_period'], $payload['slot_page']);
 
         $session->update([
             'current_step' => 'SELECT_DATE',
             'payload' => $payload,
         ]);
 
-        $this->whatsapp->sendList(
+        $this->queueList(
             $phone,
             "يرجى اختيار التاريخ المناسب:",
             "عرض التواريخ",
@@ -285,7 +462,7 @@ class WhatsAppBotEngine
     private function handleDateSelection(string $phone, string $inputId, WhatsappSession $session): void
     {
         $payload = $session->payload ?? [];
-        $providerId = $payload['provider_id'] ?? null;
+        $providerId = (int) ($payload['provider_id'] ?? 0);
 
         if (!str_starts_with($inputId, 'DATE_') || !$providerId) {
             $this->promptSpecialties($phone, $session);
@@ -293,56 +470,205 @@ class WhatsAppBotEngine
         }
 
         $selectedDate = str_replace('DATE_', '', $inputId);
-
-        $slotsQuery = TimeSlot::where('provider_id', $providerId)
-            ->whereDate('date', $selectedDate)
-            ->bookable()
-            ->orderBy('start_time')
-            ->limit(10);
-
-        // Exclude slots in the past if selected date is today
-        if ($selectedDate === now()->toDateString()) {
-            $slotsQuery->where('start_time', '>', now()->format('H:i:s'));
-        }
-
-        $slots = $slotsQuery->get();
+        $slots = $this->fetchDateSlots($providerId, $selectedDate);
 
         if ($slots->isEmpty()) {
-            $this->whatsapp->sendText($phone, "عذراً، نفدت المواعيد في هذا التاريخ. يرجى اختيار تاريخ آخر.");
-            $this->handleProviderSelection($phone, 'PROV_' . $providerId, $session);
+            $this->queueText($phone, "عذراً، نفدت المواعيد في هذا التاريخ. يرجى اختيار تاريخ آخر.");
+            $this->promptAvailableDates($phone, $providerId, $session);
             return;
         }
 
-        $rows = $slots->map(fn ($slot) => [
+        $payload['selected_date'] = $selectedDate;
+
+        if ($slots->count() > 8) {
+            $morningCount = $slots->filter(fn ($s) => $s->start_time < '13:00:00')->count();
+            $afternoonCount = $slots->filter(fn ($s) => $s->start_time >= '13:00:00')->count();
+
+            if ($morningCount > 0 && $afternoonCount > 0) {
+                $session->update([
+                    'current_step' => 'SELECT_PERIOD',
+                    'payload' => $payload,
+                ]);
+
+                $this->queueButtons(
+                    $phone,
+                    "تتوفر مواعيد في يوم *{$selectedDate}* على فترتين.\nيرجى اختيار الفترة المناسبة:",
+                    [
+                        ['id' => 'PERIOD_AM', 'title' => "صباحاً ({$morningCount} موعد)"],
+                        ['id' => 'PERIOD_PM', 'title' => "بعد الظهر ({$afternoonCount} موعد)"],
+                        ['id' => 'BACK_TO_DATES', 'title' => 'العودة للأيام'],
+                    ],
+                    'اختيار الفترة'
+                );
+                return;
+            }
+        }
+
+        $payload['selected_period'] = 'ALL';
+        $payload['slot_page'] = 0;
+        $this->sendSlotsList($phone, $session, $payload, $slots);
+    }
+
+    private function handlePeriodSelection(string $phone, string $inputId, WhatsappSession $session): void
+    {
+        $payload = $session->payload ?? [];
+        $providerId = (int) ($payload['provider_id'] ?? 0);
+        $selectedDate = $payload['selected_date'] ?? null;
+
+        if ($inputId === 'BACK_TO_DATES' && $providerId) {
+            $this->promptAvailableDates($phone, $providerId, $session);
+            return;
+        }
+
+        if (!$providerId || !$selectedDate || !in_array($inputId, ['PERIOD_AM', 'PERIOD_PM'], true)) {
+            if ($providerId) {
+                $this->promptAvailableDates($phone, $providerId, $session);
+            } else {
+                $this->promptSpecialties($phone, $session);
+            }
+            return;
+        }
+
+        $period = $inputId === 'PERIOD_AM' ? 'AM' : 'PM';
+        $slots = $this->fetchDateSlots($providerId, $selectedDate, $period);
+
+        if ($slots->isEmpty()) {
+            $this->queueText($phone, "عذراً، نفدت المواعيد في هذه الفترة.");
+            $this->handleDateSelection($phone, 'DATE_' . $selectedDate, $session);
+            return;
+        }
+
+        $payload['selected_period'] = $period;
+        $payload['slot_page'] = 0;
+        $this->sendSlotsList($phone, $session, $payload, $slots);
+    }
+
+    private function sendSlotsList(string $phone, WhatsappSession $session, array $payload, $slots): void
+    {
+        $selectedDate = $payload['selected_date'];
+        $period = $payload['selected_period'] ?? 'ALL';
+        $page = max(0, (int) ($payload['slot_page'] ?? 0));
+
+        $total = $slots->count();
+        $hasMultiplePages = $total > 8;
+        $perPage = $hasMultiplePages ? 7 : 8;
+        $offset = $page * $perPage;
+
+        if ($offset >= $total) {
+            $page = 0;
+            $offset = 0;
+        }
+
+        $pageSlots = $slots->slice($offset, $perPage);
+
+        $rows = $pageSlots->map(fn ($slot) => [
             'id' => 'SLOT_' . $slot->id,
             'title' => 'الساعة ' . substr($slot->start_time, 0, 5),
             'description' => 'حتى ' . substr($slot->end_time, 0, 5),
-        ])->toArray();
+        ])->values()->toArray();
 
-        $payload['selected_date'] = $selectedDate;
+        if ($hasMultiplePages) {
+            $nextPage = ($offset + $perPage < $total) ? $page + 1 : 0;
+            $rows[] = [
+                'id' => 'SLOT_PAGE_' . $nextPage,
+                'title' => $nextPage > 0 ? '➡️ عرض أوقات إضافية' : '⬅️ العودة للأوقات السابقة',
+                'description' => 'تصفح باقي ساعات اليوم',
+            ];
+        }
+
+        $rows[] = [
+            'id' => 'BACK_TO_DATES',
+            'title' => '📅 العودة للأيام',
+            'description' => 'اختيار يوم آخر',
+        ];
+
+        $rows[] = [
+            'id' => 'GO_MAIN_MENU',
+            'title' => '❌ إلغاء والعودة للرئيسية',
+            'description' => 'الرجوع إلى القائمة الرئيسية',
+        ];
+
+        $payload['slot_page'] = $page;
         $session->update([
             'current_step' => 'SELECT_SLOT',
             'payload' => $payload,
         ]);
 
-        $this->whatsapp->sendList(
+        $periodLabel = match ($period) {
+            'AM' => ' (الفترة الصباحية)',
+            'PM' => ' (فترة بعد الظهر)',
+            default => '',
+        };
+
+        $this->queueList(
             $phone,
-            "اختر الساعة المناسبة ليوم {$selectedDate}:",
+            "اختر الساعة المناسبة ليوم {$selectedDate}{$periodLabel}:",
             "عرض الأوقات",
             "الساعات المتاحة",
             $rows
         );
     }
 
+    private function fetchDateSlots(int $providerId, string $selectedDate, string $period = 'ALL')
+    {
+        $slotsQuery = TimeSlot::where('provider_id', $providerId)
+            ->whereBetween('date', [$selectedDate, $selectedDate . ' 23:59:59'])
+            ->bookable()
+            ->orderBy('start_time');
+
+        if ($selectedDate === now()->toDateString()) {
+            $slotsQuery->where('start_time', '>', now()->format('H:i:s'));
+        }
+
+        if ($period === 'AM') {
+            $slotsQuery->where('start_time', '<', '13:00:00');
+        } elseif ($period === 'PM') {
+            $slotsQuery->where('start_time', '>=', '13:00:00');
+        }
+
+        return $slotsQuery->get();
+    }
+
     private function handleSlotSelection(string $phone, string $inputId, Patient $patient, WhatsappSession $session): void
     {
+        $payload = $session->payload ?? [];
+        $providerId = (int) ($payload['provider_id'] ?? 0);
+        $selectedDate = $payload['selected_date'] ?? null;
+
+        if ($inputId === 'BACK_TO_DATES') {
+            if ($providerId) {
+                $this->promptAvailableDates($phone, $providerId, $session);
+            } else {
+                $this->promptSpecialties($phone, $session);
+            }
+            return;
+        }
+
+        if (str_starts_with($inputId, 'SLOT_PAGE_') && $providerId && $selectedDate) {
+            $targetPage = (int) str_replace('SLOT_PAGE_', '', $inputId);
+            $period = $payload['selected_period'] ?? 'ALL';
+            $slots = $this->fetchDateSlots($providerId, $selectedDate, $period);
+
+            if ($slots->isEmpty()) {
+                $this->promptAvailableDates($phone, $providerId, $session);
+                return;
+            }
+
+            $payload['slot_page'] = $targetPage;
+            $this->sendSlotsList($phone, $session, $payload, $slots);
+            return;
+        }
+
         if (!str_starts_with($inputId, 'SLOT_')) {
-            $this->promptSpecialties($phone, $session);
+            if ($providerId && $selectedDate) {
+                $this->handleDateSelection($phone, 'DATE_' . $selectedDate, $session);
+            } else {
+                $this->promptSpecialties($phone, $session);
+            }
             return;
         }
 
         $slotId = (int) str_replace('SLOT_', '', $inputId);
-        $payload = $session->payload ?? [];
         $payload['time_slot_id'] = $slotId;
 
         if (!empty($patient->last_registered_name)) {
@@ -351,12 +677,13 @@ class WhatsAppBotEngine
                 'payload' => $payload,
             ]);
 
-            $this->whatsapp->sendButtons(
+            $this->queueButtons(
                 $phone,
                 "هل الحجز باسم المريض المسجل لدينا:\n*{$patient->last_registered_name}*؟",
                 [
                     ['id' => 'NAME_KEEP', 'title' => 'نعم، نفس الاسم'],
                     ['id' => 'NAME_NEW', 'title' => 'تعديل / اسم آخر'],
+                    ['id' => 'GO_MAIN_MENU', 'title' => 'إلغاء / الرئيسية'],
                 ]
             );
             return;
@@ -367,7 +694,13 @@ class WhatsAppBotEngine
             'payload' => $payload,
         ]);
 
-        $this->whatsapp->sendText($phone, "يرجى كتابة الاسم الكامل للمريض (الاسم والكنية):");
+        $this->queueButtons(
+            $phone,
+            "يرجى كتابة الاسم الكامل للمريض (الاسم والكنية) في رسالة نصية:",
+            [
+                ['id' => 'GO_MAIN_MENU', 'title' => 'إلغاء / الرئيسية'],
+            ]
+        );
     }
 
     private function handleExistingNameChoice(string $phone, string $inputId, Patient $patient, WhatsappSession $session): void
@@ -385,14 +718,26 @@ class WhatsAppBotEngine
             'payload' => $payload,
         ]);
 
-        $this->whatsapp->sendText($phone, "يرجى كتابة الاسم الكامل للمريض:");
+        $this->queueButtons(
+            $phone,
+            "يرجى كتابة الاسم الكامل للمريض في رسالة نصية:",
+            [
+                ['id' => 'GO_MAIN_MENU', 'title' => 'إلغاء / الرئيسية'],
+            ]
+        );
     }
 
     private function handleNewNameInput(string $phone, string $inputText, Patient $patient, WhatsappSession $session): void
     {
         $cleanName = trim($inputText);
         if (mb_strlen($cleanName) < 3) {
-            $this->whatsapp->sendText($phone, "يرجى إدخال اسم صحيح وكامل (3 أحرف على الأقل):");
+            $this->queueButtons(
+                $phone,
+                "يرجى إدخال اسم صحيح وكامل (3 أحرف على الأقل):",
+                [
+                    ['id' => 'GO_MAIN_MENU', 'title' => 'إلغاء / الرئيسية'],
+                ]
+            );
             return;
         }
 
@@ -409,7 +754,7 @@ class WhatsAppBotEngine
         $slot = TimeSlot::with('provider.specialty')->find($payload['time_slot_id'] ?? 0);
 
         if (!$slot) {
-            $this->whatsapp->sendText($phone, "حدث خطأ في استرجاع بيانات الموعد. يرجى المحاولة من جديد.");
+            $this->queueText($phone, "حدث خطأ في استرجاع بيانات الموعد. يرجى المحاولة من جديد.");
             $this->promptSpecialties($phone, $session);
             return;
         }
@@ -433,12 +778,12 @@ class WhatsAppBotEngine
             . "• الساعة: {$timeStr}\n\n"
             . "هل تؤكد حجز هذا الموعد؟";
 
-        $this->whatsapp->sendButtons(
+        $this->queueButtons(
             $phone,
             $summary,
             [
                 ['id' => 'CONFIRM_YES', 'title' => 'تأكيد الحجز'],
-                ['id' => 'GO_MAIN_MENU', 'title' => 'إلغاء'],
+                ['id' => 'GO_MAIN_MENU', 'title' => 'إلغاء / الرئيسية'],
             ],
             'تأكيد الموعد'
         );
@@ -462,20 +807,30 @@ class WhatsAppBotEngine
                 'payload' => [],
             ]);
 
-            $this->whatsapp->sendText(
+            $this->queueButtons(
                 $phone,
                 "✅ *تم تأكيد حجزك بنجاح!*\n"
                 . "رقم الموعد: #{$appointment->id}\n"
                 . "التاريخ: {$appointment->appointment_date->toDateString()}\n"
                 . "الساعة: " . substr($appointment->start_time, 0, 5) . "\n\n"
-                . "يرجى الحضور قبل الموعد بـ 10 دقائق. أرسل 0 للعودة للقائمة الرئيسية."
+                . "يرجى الحضور قبل الموعد بـ 10 دقائق.",
+                [
+                    ['id' => 'GO_MAIN_MENU', 'title' => 'القائمة الرئيسية'],
+                ]
             );
         } catch (DomainException $e) {
-            $this->whatsapp->sendText(
+            $session->update([
+                'current_step' => 'MAIN_MENU',
+                'payload' => [],
+            ]);
+
+            $this->queueButtons(
                 $phone,
-                "⚠️ تعذر إتمام الحجز: {$e->getMessage()}\nيرجى اختيار موعد آخر."
+                "⚠️ تعذر إتمام الحجز: {$e->getMessage()}",
+                [
+                    ['id' => 'GO_MAIN_MENU', 'title' => 'القائمة الرئيسية'],
+                ]
             );
-            $this->promptSpecialties($phone, $session);
         }
     }
 
@@ -484,15 +839,21 @@ class WhatsAppBotEngine
         $appointments = Appointment::with('provider')
             ->where('patient_id', $patient->id)
             ->where('status', 'scheduled')
-            ->whereDate('appointment_date', '>=', now()->toDateString())
+            ->where('appointment_date', '>=', now()->toDateString())
             ->orderBy('appointment_date')
             ->orderBy('start_time')
-            ->limit(10)
+            ->limit(9)
             ->get();
 
         if ($appointments->isEmpty()) {
-            $this->whatsapp->sendText($phone, "لا توجد لديك مواعيد قادمة مسجلة حالياً.\nأرسل 0 للعودة للقائمة الرئيسية.");
             $session->update(['current_step' => 'MAIN_MENU']);
+            $this->queueButtons(
+                $phone,
+                "لا توجد لديك مواعيد قادمة مسجلة حالياً.",
+                [
+                    ['id' => 'GO_MAIN_MENU', 'title' => 'القائمة الرئيسية'],
+                ]
+            );
             return;
         }
 
@@ -505,11 +866,17 @@ class WhatsAppBotEngine
             ];
         })->toArray();
 
+        $rows[] = [
+            'id' => 'GO_MAIN_MENU',
+            'title' => '❌ إلغاء والعودة للرئيسية',
+            'description' => 'الرجوع إلى القائمة الرئيسية',
+        ];
+
         $session->update(['current_step' => 'MY_APPOINTMENTS']);
 
-        $this->whatsapp->sendList(
+        $this->queueList(
             $phone,
-            "مواعيدك القادمة:\nاختر الموعد من القائمة أدناه إذا كنت ترغب في *إلغائه*، أو أرسل 0 للعودة.",
+            "مواعيدك القادمة:\nاختر الموعد من القائمة أدناه إذا كنت ترغب في *إلغائه*:",
             "مواعيدي القادمة",
             "اضغط لإلغاء الموعد",
             $rows
@@ -531,7 +898,7 @@ class WhatsAppBotEngine
             ->first();
 
         if (!$appointment) {
-            $this->whatsapp->sendText($phone, "لم يتم العثور على الموعد المطلوب.");
+            $this->queueText($phone, "لم يتم العثور على الموعد المطلوب.");
             $this->sendMainMenu($phone, $clinicName, $session);
             return;
         }
@@ -545,12 +912,12 @@ class WhatsAppBotEngine
         $dateStr = $appointment->appointment_date->toDateString();
         $timeStr = substr($appointment->start_time, 0, 5);
 
-        $this->whatsapp->sendButtons(
+        $this->queueButtons(
             $phone,
             "هل أنت متأكد من رغبتك في إلغاء الموعد رقم #{$appointment->id}؟\n• الطبيب: {$providerName}\n• التاريخ: {$dateStr}\n• الساعة: {$timeStr}",
             [
                 ['id' => 'CANCEL_YES', 'title' => 'نعم، تأكيد الإلغاء'],
-                ['id' => 'GO_MAIN_MENU', 'title' => 'تراجع'],
+                ['id' => 'GO_MAIN_MENU', 'title' => 'إلغاء / الرئيسية'],
             ],
             'تأكيد إلغاء الموعد'
         );
@@ -571,24 +938,33 @@ class WhatsAppBotEngine
             ->first();
 
         if (!$appointment) {
-            $this->whatsapp->sendText($phone, "لم يتم العثور على الموعد المطلوب.");
+            $this->queueText($phone, "لم يتم العثور على الموعد المطلوب.");
             $this->sendMainMenu($phone, $clinicName, $session);
             return;
-        }
-
-        try {
-            $this->bookingService->cancelAppointment($appointment->id, 'Cancelled by patient via WhatsApp');
-            $this->whatsapp->sendText(
-                $phone,
-                "🗑️ تم إلغاء الموعد رقم #{$appointment->id} بنجاح.\nأرسل 0 للعودة للقائمة الرئيسية."
-            );
-        } catch (DomainException $e) {
-            $this->whatsapp->sendText($phone, "تعذر إلغاء الموعد: {$e->getMessage()}");
         }
 
         $session->update([
             'current_step' => 'MAIN_MENU',
             'payload' => [],
         ]);
+
+        try {
+            $this->bookingService->cancelAppointment($appointment->id, 'Cancelled by patient via WhatsApp');
+            $this->queueButtons(
+                $phone,
+                "🗑️ تم إلغاء الموعد رقم #{$appointment->id} بنجاح.",
+                [
+                    ['id' => 'GO_MAIN_MENU', 'title' => 'القائمة الرئيسية'],
+                ]
+            );
+        } catch (DomainException $e) {
+            $this->queueButtons(
+                $phone,
+                "تعذر إلغاء الموعد: {$e->getMessage()}",
+                [
+                    ['id' => 'GO_MAIN_MENU', 'title' => 'القائمة الرئيسية'],
+                ]
+            );
+        }
     }
 }

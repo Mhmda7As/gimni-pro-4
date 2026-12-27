@@ -30,7 +30,13 @@ class AuthController extends Controller
         }
 
         $tokenName = $validated['device_name'] ?? 'excel-client';
-        $token = $user->createToken($tokenName)->plainTextToken;
+        $abilities = match ($user->role) {
+            'admin' => ['appointments:read', 'appointments:write', 'finance:read', 'admin:read', 'admin:write'],
+            'secretary' => ['appointments:read', 'appointments:write'],
+            'accountant' => ['finance:read'],
+            default => [],
+        };
+        $token = $user->createToken($tokenName, $abilities)->plainTextToken;
 
         AuditLoggerService::log('user_logged_in', $user, null, ['device' => $tokenName], $user->id);
 

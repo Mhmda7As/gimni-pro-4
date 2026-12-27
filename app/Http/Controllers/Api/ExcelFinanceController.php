@@ -15,10 +15,10 @@ class ExcelFinanceController extends Controller
             ->where('payment_amount', '>', 0);
 
         if ($request->filled('from')) {
-            $query->whereDate('appointment_date', '>=', $request->from);
+            $query->where('appointment_date', '>=', $request->from);
         }
         if ($request->filled('to')) {
-            $query->whereDate('appointment_date', '<=', $request->to);
+            $query->where('appointment_date', '<=', $request->to . ' 23:59:59');
         }
 
         $records = $query->orderByDesc('appointment_date')

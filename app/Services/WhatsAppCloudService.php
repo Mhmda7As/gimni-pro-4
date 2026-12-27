@@ -2,8 +2,11 @@
 
 namespace App\Services;
 
+use App\Jobs\SendWhatsAppMessageJob;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Str;
+use RuntimeException;
 
 class WhatsAppCloudService
 {
@@ -116,26 +119,33 @@ class WhatsAppCloudService
         ]);
     }
 
-    private function dispatch(array $payload): bool
+    public function sendRawPayload(array $payload): void
     {
-        if (config('services.whatsapp.sandbox', true) || empty($this->token)) {
-            Log::info('WhatsApp Dry-Run Dispatch:', $payload);
-            return true;
-        }
-
         $response = Http::withToken($this->token)
             ->timeout(10)
             ->acceptJson()
             ->post($this->baseUrl, $payload);
 
         if ($response->failed()) {
-            Log::error('WhatsApp Cloud API Error', [
+            Log::warning('WhatsApp Cloud API Error', [
                 'status' => $response->status(),
                 'body' => $response->json(),
-                'payload' => $payload,
+                'to' => $payload['to'] ?? null,
             ]);
-            return false;
+
+            throw new RuntimeException('WhatsApp Cloud API request failed with status ' . $response->status());
         }
+    }
+
+    private function dispatch(array $payload, ?string $idempotencyKey = null): bool
+    {
+        if (config('services.whatsapp.sandbox', true) || empty($this->token)) {
+            Log::info('WhatsApp Dry-Run Dispatch:', $payload);
+            return true;
+        }
+
+        $key = $idempotencyKey ?? (string) Str::uuid();
+        SendWhatsAppMessageJob::dispatch($payload, $key)->afterCommit();
 
         return true;
     }

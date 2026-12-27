@@ -25,7 +25,7 @@ class ExcelAppointmentController extends Controller
         $date = $request->input('date', Carbon::today()->toDateString());
 
         $appointments = Appointment::with(['patient', 'provider.specialty'])
-            ->whereDate('appointment_date', $date)
+            ->whereBetween('appointment_date', [$date, $date . ' 23:59:59'])
             ->where('is_archived', false)
             ->orderBy('start_time')
             ->get()
@@ -42,21 +42,14 @@ class ExcelAppointmentController extends Controller
      */
     public function archive(Request $request)
     {
-        $table = (new Appointment)->getTable();
-        $hasIsArchived = \Illuminate\Support\Facades\Schema::hasColumn($table, 'is_archived');
-        $hasArchived = \Illuminate\Support\Facades\Schema::hasColumn($table, 'archived');
+        $today = Carbon::today()->toDateString();
 
-        $query = Appointment::with(['patient', 'provider.specialty'])
-            ->where(function ($q) use ($hasIsArchived, $hasArchived) {
-                $q->whereDate('appointment_date', '<', Carbon::today());
-                if ($hasIsArchived) {
-                    $q->orWhere('is_archived', true);
-                } elseif ($hasArchived) {
-                    $q->orWhere('archived', true);
-                }
-            });
-
-        $appointments = $query->orderByDesc('appointment_date')
+        $appointments = Appointment::with(['patient', 'provider.specialty'])
+            ->where(function ($q) use ($today) {
+                $q->where('appointment_date', '<', $today)
+                  ->orWhere('is_archived', true);
+            })
+            ->orderByDesc('appointment_date')
             ->limit(1000)
             ->get()
             ->map(fn($app) => $this->formatRow($app));

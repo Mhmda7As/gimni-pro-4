@@ -16,11 +16,14 @@ class AuditLoggerService
         ?array $newValues = null,
         ?int $userId = null
     ): AuditLog {
+        $rawId = $model->getKey();
+        $modelId = is_numeric($rawId) ? (int) $rawId : null;
+
         return AuditLog::create([
             'user_id' => $userId ?? Auth::id(),
             'action' => $action,
             'model_type' => $model->getMorphClass(),
-            'model_id' => $model->getKey(),
+            'model_id' => $modelId,
             'old_values' => $oldValues,
             'new_values' => $newValues,
             'ip_address' => Request::ip(),

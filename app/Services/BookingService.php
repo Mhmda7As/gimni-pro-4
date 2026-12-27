@@ -12,6 +12,29 @@ use Illuminate\Support\Facades\DB;
 class BookingService
 {
     /**
+     * Check if the patient already has an active upcoming appointment in the given specialty.
+     */
+    public function getActiveSpecialtyAppointment(int $patientId, int$specialtyId): ?Appointment
+    {
+        $today = now()->toDateString();$nowTime = now()->format('H:i:s');
+
+        return Appointment::with('provider')
+            ->where('patient_id', $patientId)
+            ->where('status', 'scheduled')
+            ->whereHas('provider', fn ($q) => $q->where('specialty_id',$specialtyId))
+            ->where(function ($q) use ($today,$nowTime) {
+                $q->where('appointment_date', '>', $today . ' 23:59:59')
+                  ->orWhere(function ($sub) use ($today, $nowTime) {
+                      $sub->whereBetween('appointment_date', [$today, $today . ' 23:59:59'])
+                          ->where('start_time', '>=', $nowTime);
+                  });
+            })
+            ->orderBy('appointment_date')
+            ->orderBy('start_time')
+            ->first();
+    }
+
+    /**
      * Atomically book a time slot for a patient with row-level locking.
      */
     public function bookSlot(
@@ -50,9 +73,23 @@ class BookingService
                 throw new DomainException('Booking is disabled for this specialty.');
             }
 
+            // 3.5 Enforce one active appointment per specialty per patient
+            $existingActive = $this->getActiveSpecialtyAppointment($patient->id,
+                (int) $slot->provider->specialty_id
+            );
+
+            if ($existingActive) {
+                $docName =$existingActive->provider?->name ?? '';
+                $dateStr =$existingActive->appointment_date->toDateString();
+                $timeStr = substr($existingActive->start_time, 0, 5);
+                throw new DomainException(
+                    "لديك موعد نشط مسبقاً في هذا القسم مع د. {$docName} بتاريخ {$dateStr} الساعة {$timeStr}. لا يمكنك حجز موعد آخر في نفس القسم قبل انتهاء أو إلغاء موعدك الحالي."
+                );
+            }
+
             // 4. Validate slot availability (either 'available' or expired 'cooldown')
-            $isAvailable = $slot->status === 'available';
-            $isCooldownExpired = $slot->status === 'cooldown'
+            $isAvailable =$slot->status === 'available';
+            $isCooldownExpired =$slot->status === 'cooldown'
                 && $slot->available_at !== null
                 && $slot->available_at->lte(now());
 
@@ -89,8 +126,7 @@ class BookingService
                 'appointment_booked',
                 $appointment,
                 null,
-                $appointment->toArray(),
-                $actorUserId
+                $appointment->toArray(),$actorUserId
             );
 
             return $appointment;
@@ -105,7 +141,7 @@ class BookingService
         ?string $reason = null,
         ?int $actorUserId = null
     ): Appointment {
-        return DB::transaction(function () use ($appointmentId, $reason, $actorUserId) {
+        return DB::transaction(function () use ($appointmentId, $reason,$actorUserId) {
             $appointment = Appointment::lockForUpdate()->findOrFail($appointmentId);
 
             if ($appointment->appointment_date->lt(now()->startOfDay())) {
@@ -116,8 +152,7 @@ class BookingService
                 throw new DomainException('Only scheduled appointments can be cancelled.');
             }
 
-            $oldValues = $appointment->toArray();
-            $cooldownMinutes = (int) Setting::getValue('cancellation_cooldown_minutes', 10);
+            $oldValues = $appointment->toArray();$cooldownMinutes = (int) Setting::getValue('cancellation_cooldown_minutes', 10);
 
             $appointment->update([
                 'status' => 'cancelled',
@@ -126,8 +161,7 @@ class BookingService
 
             if ($appointment->time_slot_id) {
                 $slot = TimeSlot::lockForUpdate()->find($appointment->time_slot_id);
-                if ($slot) {
-                    $slot->update([
+                if ($slot) {$slot->update([
                         'status' => 'cooldown',
                         'available_at' => now()->addMinutes($cooldownMinutes),
                     ]);
@@ -136,10 +170,8 @@ class BookingService
 
             AuditLoggerService::log(
                 'appointment_cancelled',
-                $appointment,
-                $oldValues,
-                $appointment->fresh()->toArray(),
-                $actorUserId
+                $appointment,$oldValues,
+                $appointment->fresh()->toArray(),$actorUserId
             );
 
             return $appointment;
@@ -151,7 +183,7 @@ class BookingService
      */
     public function markAsNoShow(int $appointmentId, ?int $actorUserId = null): Appointment
     {
-        return DB::transaction(function () use ($appointmentId, $actorUserId) {
+        return DB::transaction(function () use ($appointmentId,$actorUserId) {
             $appointment = Appointment::lockForUpdate()->findOrFail($appointmentId);
 
             if ($appointment->appointment_date->lt(now()->startOfDay())) {
@@ -162,24 +194,22 @@ class BookingService
                 throw new DomainException('Only scheduled appointments can be marked as no-show.');
             }
 
-            $oldValues = $appointment->toArray();
+            $oldValues =$appointment->toArray();
 
             $appointment->update([
                 'status' => 'no_show',
             ]);
 
             $patient = Patient::lockForUpdate()->findOrFail($appointment->patient_id);
-            $newNoShowCount = $patient->no_show_count + 1;
+            $newNoShowCount =$patient->no_show_count + 1;
 
-            $banLimit = (int) Setting::getValue('auto_ban_no_show_limit', 3);
-            $banDays = (int) Setting::getValue('auto_ban_days', 30);
+            $banLimit = (int) Setting::getValue('auto_ban_no_show_limit', 3);$banDays = (int) Setting::getValue('auto_ban_days', 30);
 
             $patientUpdate = [
                 'no_show_count' => $newNoShowCount,
             ];
 
-            if ($newNoShowCount >= $banLimit && !$patient->isCurrentlyBanned()) {
-                $patientUpdate['is_banned'] = true;
+            if ($newNoShowCount >=$banLimit && !$patient->isCurrentlyBanned()) {$patientUpdate['is_banned'] = true;
                 $patientUpdate['banned_until'] = $banDays > 0 ? now()->addDays($banDays) : null;
             }
 
@@ -187,8 +217,7 @@ class BookingService
 
             AuditLoggerService::log(
                 'appointment_no_show',
-                $appointment,
-                $oldValues,
+                $appointment,$oldValues,
                 [
                     'appointment' => $appointment->fresh()->toArray(),
                     'patient_no_show_count' => $patient->no_show_count,

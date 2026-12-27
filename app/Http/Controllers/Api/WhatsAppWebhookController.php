@@ -35,14 +35,18 @@ class WhatsAppWebhookController extends Controller
      */
     public function handle(Request $request): Response
     {
-        // Verify Meta Payload Signature
-        $appSecret = config('services.whatsapp.app_secret');
-        if (app()->environment('production') && (empty($appSecret) || $appSecret === 'your_meta_app_secret')) {
-            Log::error('WhatsApp Webhook App Secret is not configured in production.');
+        // Verify Meta Payload Signature whenever in production or real credentials are configured
+        $appSecret = (string) config('services.whatsapp.app_secret');
+        $isPlaceholderSecret = $appSecret === '' || $appSecret === 'your_meta_app_secret';
+        $hasRealCredentials = !config('services.whatsapp.sandbox', true)
+            && !empty(config('services.whatsapp.access_token'));
+
+        if ((app()->environment('production') || $hasRealCredentials) && $isPlaceholderSecret) {
+            Log::error('WhatsApp Webhook App Secret is not configured.');
             return response('Webhook secret not configured', 500);
         }
 
-        if (!empty($appSecret) && $appSecret !== 'your_meta_app_secret') {
+        if (!$isPlaceholderSecret) {
             $signature = $request->header('X-Hub-Signature-256');
             $expected = 'sha256=' . hash_hmac('sha256', $request->getContent(), $appSecret);
 
@@ -63,6 +67,7 @@ class WhatsAppWebhookController extends Controller
                 continue;
             }
 
+            $wamid = trim((string) ($message['id'] ?? ''));
             $type = $message['type'] ?? 'text';
             $inputId = '';
             $inputText = '';
@@ -82,7 +87,12 @@ class WhatsAppWebhookController extends Controller
             }
 
             if ($inputId !== '' || $inputText !== '') {
-                $this->botEngine->handleIncoming($from, $inputId, $inputText);
+                $this->botEngine->handleIncoming(
+                    $from,
+                    $inputId,
+                    $inputText,
+                    $wamid !== '' ? $wamid : null
+                );
             }
         }
 
