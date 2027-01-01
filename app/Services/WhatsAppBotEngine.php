@@ -108,7 +108,7 @@ class WhatsAppBotEngine
                 'SELECT_PERIOD' => $this->handlePeriodSelection($cleanPhone, $inputId, $session),
                 'SELECT_SLOT' => $this->handleSlotSelection($cleanPhone, $inputId, $patient, $session),
                 'CONFIRM_EXISTING_NAME' => $this->handleExistingNameChoice($cleanPhone, $inputId, $patient, $session),
-                'ENTER_NEW_NAME' => $this->handleNewNameInput($cleanPhone, $inputText, $patient, $session),
+                'ENTER_NEW_NAME' => $this->handleNewNameInput($cleanPhone, $inputId, $inputText, $patient, $session),
                 'CONFIRM_BOOKING' => $this->handleBookingConfirmation($cleanPhone, $inputId, $patient, $session, $clinicName),
                 'MY_APPOINTMENTS' => $this->handleCancelAppointmentSelection($cleanPhone, $inputId, $patient, $session, $clinicName),
                 'CONFIRM_CANCEL' => $this->handleCancelConfirmation($cleanPhone, $inputId, $patient, $session, $clinicName),
@@ -229,21 +229,7 @@ class WhatsAppBotEngine
     private function handleMainMenu(string $phone, string $inputId, Patient $patient, WhatsappSession $session, string $clinicName): void
     {
         if ($inputId === 'ACT_BOOK') {
-            if (!$patient->kvkk_accepted) {
-                $session->update(['current_step' => 'KVKK_CONSENT']);
-                $this->queueButtons(
-                    $phone,
-                    "قبل المتابعة، يرجى الموافقة على سياسة حماية البيانات الشخصية (KVKK) الخاصة بالعيادة لاستخدام بياناتك في تنظيم المواعيد الطبية.",
-                    [
-                        ['id' => 'KVKK_YES', 'title' => 'أوافق وأتابع'],
-                        ['id' => 'GO_MAIN_MENU', 'title' => 'إلغاء / الرئيسية'],
-                    ],
-                    'موافقة KVKK'
-                );
-                return;
-            }
-
-            $this->promptSpecialties($phone, $session);
+            $this->promptNameStep($phone, $patient, $session);
             return;
         }
 
@@ -253,6 +239,65 @@ class WhatsAppBotEngine
         }
 
         $this->sendMainMenu($phone, $clinicName, $session);
+    }
+
+    private function promptNameStep(string $phone, Patient $patient, WhatsappSession $session): void
+    {
+        $payload = $session->payload ?? [];
+
+        if (!empty($patient->last_registered_name)) {
+            $session->update([
+                'current_step' => 'CONFIRM_EXISTING_NAME',
+                'payload' => $payload,
+            ]);
+
+            $this->queueButtons(
+                $phone,
+                "هل الحجز باسم المريض المسجل لدينا:\n*{$patient->last_registered_name}*؟",
+                [
+                    ['id' => 'NAME_KEEP', 'title' => 'نعم، نفس الاسم'],
+                    ['id' => 'NAME_NEW', 'title' => 'تعديل / اسم آخر'],
+                    ['id' => 'GO_MAIN_MENU', 'title' => 'إلغاء / الرئيسية'],
+                ]
+            );
+            return;
+        }
+
+        $session->update([
+            'current_step' => 'ENTER_NEW_NAME',
+            'payload' => $payload,
+        ]);
+
+        $this->queueButtons(
+            $phone,
+            "يرجى كتابة الاسم الكامل للمريض (الاسم والكنية) في رسالة نصية:",
+            [
+                ['id' => 'GO_MAIN_MENU', 'title' => 'إلغاء / الرئيسية'],
+            ]
+        );
+    }
+
+    private function promptKvkkOrSpecialties(string $phone, Patient $patient, WhatsappSession $session, array $payload): void
+    {
+        if (!$patient->kvkk_accepted) {
+            $session->update([
+                'current_step' => 'KVKK_CONSENT',
+                'payload' => $payload,
+            ]);
+            $this->queueButtons(
+                $phone,
+                "قبل المتابعة، يرجى الموافقة على سياسة حماية البيانات الشخصية (KVKK) الخاصة بالعيادة لاستخدام بياناتك في تنظيم المواعيد الطبية.",
+                [
+                    ['id' => 'KVKK_YES', 'title' => 'أوافق وأتابع'],
+                    ['id' => 'GO_MAIN_MENU', 'title' => 'إلغاء / الرئيسية'],
+                ],
+                'موافقة KVKK'
+            );
+            return;
+        }
+
+        $session->update(['payload' => $payload]);
+        $this->promptSpecialties($phone, $session);
     }
 
     private function handleKvkkConsent(string $phone, string $inputId, Patient $patient, WhatsappSession $session): void
@@ -372,9 +417,12 @@ class WhatsAppBotEngine
             'description' => 'الرجوع إلى القائمة الرئيسية',
         ];
 
+        $payload = $session->payload ?? [];
+        $payload['specialty_id'] = $specialtyId;
+
         $session->update([
             'current_step' => 'SELECT_PROVIDER',
-            'payload' => ['specialty_id' => $specialtyId],
+            'payload' => $payload,
         ]);
 
         $this->queueList(
@@ -671,36 +719,7 @@ class WhatsAppBotEngine
         $slotId = (int) str_replace('SLOT_', '', $inputId);
         $payload['time_slot_id'] = $slotId;
 
-        if (!empty($patient->last_registered_name)) {
-            $session->update([
-                'current_step' => 'CONFIRM_EXISTING_NAME',
-                'payload' => $payload,
-            ]);
-
-            $this->queueButtons(
-                $phone,
-                "هل الحجز باسم المريض المسجل لدينا:\n*{$patient->last_registered_name}*؟",
-                [
-                    ['id' => 'NAME_KEEP', 'title' => 'نعم، نفس الاسم'],
-                    ['id' => 'NAME_NEW', 'title' => 'تعديل / اسم آخر'],
-                    ['id' => 'GO_MAIN_MENU', 'title' => 'إلغاء / الرئيسية'],
-                ]
-            );
-            return;
-        }
-
-        $session->update([
-            'current_step' => 'ENTER_NEW_NAME',
-            'payload' => $payload,
-        ]);
-
-        $this->queueButtons(
-            $phone,
-            "يرجى كتابة الاسم الكامل للمريض (الاسم والكنية) في رسالة نصية:",
-            [
-                ['id' => 'GO_MAIN_MENU', 'title' => 'إلغاء / الرئيسية'],
-            ]
-        );
+        $this->promptBookingSummary($phone, $payload, $session);
     }
 
     private function handleExistingNameChoice(string $phone, string $inputId, Patient $patient, WhatsappSession $session): void
@@ -709,7 +728,7 @@ class WhatsAppBotEngine
 
         if ($inputId === 'NAME_KEEP') {
             $payload['patient_name'] = $patient->last_registered_name;
-            $this->promptBookingSummary($phone, $payload, $session);
+            $this->promptKvkkOrSpecialties($phone, $patient, $session, $payload);
             return;
         }
 
@@ -727,8 +746,19 @@ class WhatsAppBotEngine
         );
     }
 
-    private function handleNewNameInput(string $phone, string $inputText, Patient $patient, WhatsappSession $session): void
+    private function handleNewNameInput(string $phone, string $inputId, string $inputText, Patient $patient, WhatsappSession $session): void
     {
+        if (preg_match('/^(ACT_|KVKK_|SPEC_|PROV_|DATE_|PERIOD_|SLOT_|NAME_|CONFIRM_|CANCEL_|BACK_|GO_)/', $inputId)) {
+            $this->queueButtons(
+                $phone,
+                "يرجى كتابة الاسم الكامل للمريض (الاسم والكنية) في رسالة نصية:",
+                [
+                    ['id' => 'GO_MAIN_MENU', 'title' => 'إلغاء / الرئيسية'],
+                ]
+            );
+            return;
+        }
+
         $cleanName = trim($inputText);
         if (mb_strlen($cleanName) < 3) {
             $this->queueButtons(
@@ -746,7 +776,7 @@ class WhatsAppBotEngine
         $payload = $session->payload ?? [];
         $payload['patient_name'] = $cleanName;
 
-        $this->promptBookingSummary($phone, $payload, $session);
+        $this->promptKvkkOrSpecialties($phone, $patient, $session, $payload);
     }
 
     private function promptBookingSummary(string $phone, array $payload, WhatsappSession $session): void
