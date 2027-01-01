@@ -68,6 +68,7 @@ class WhatsAppWebhookController extends Controller
             }
 
             $wamid = trim((string) ($message['id'] ?? ''));
+            $metaTimestamp = isset($message['timestamp']) ? trim((string) $message['timestamp']) : null;
             $type = $message['type'] ?? 'text';
             $inputId = '';
             $inputText = '';
@@ -91,7 +92,8 @@ class WhatsAppWebhookController extends Controller
                     $from,
                     $inputId,
                     $inputText,
-                    $wamid !== '' ? $wamid : null
+                    $wamid !== '' ? $wamid : null,
+                    $metaTimestamp !== '' ? $metaTimestamp : null
                 );
             }
         }

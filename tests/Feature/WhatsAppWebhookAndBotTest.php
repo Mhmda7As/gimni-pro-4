@@ -4,6 +4,7 @@ namespace Tests\Feature;
 
 use App\Models\Appointment;
 use App\Models\Patient;
+use App\Models\PatientConsent;
 use App\Models\Provider;
 use App\Models\Setting;
 use App\Models\Specialty;
@@ -145,27 +146,14 @@ class WhatsAppWebhookAndBotTest extends TestCase
         ]);
         $this->assertSame('ENTER_NEW_NAME', WhatsappSession::where('phone_number', $phone)->value('current_step'));
 
-        // 3. Enter Patient Name -> KVKK_CONSENT
-        $this->sendWebhookMessage($phone, ['type' => 'text', 'text' => ['body' => 'يوسف المنصور']]);
+        // 3. Enter Patient Name (English/Turkish) -> KVKK_CONSENT
+        $this->sendWebhookMessage($phone, ['type' => 'text', 'text' => ['body' => 'Yusuf Almansour']]);
         $this->assertSame('KVKK_CONSENT', WhatsappSession::where('phone_number', $phone)->value('current_step'));
 
-        // Guard: Specialty selection cannot be reached before KVKK consent
+        // Guard: Specialty selection cannot be reached before KVKK consent (re-prompts KVKK_CONSENT)
         $this->sendWebhookMessage($phone, [
             'type' => 'interactive',
             'interactive' => ['type' => 'list_reply', 'list_reply' => ['id' => 'SPEC_' . $this->specialty->id, 'title' => 'Dentistry']],
-        ]);
-        $this->assertNotSame('SELECT_SPECIALTY', WhatsappSession::where('phone_number', $phone)->value('current_step'));
-        $this->assertNotSame('SELECT_PROVIDER', WhatsappSession::where('phone_number', $phone)->value('current_step'));
-
-        // Re-enter booking -> CONFIRM_EXISTING_NAME -> NAME_KEEP -> KVKK_CONSENT
-        $this->sendWebhookMessage($phone, [
-            'type' => 'interactive',
-            'interactive' => ['type' => 'button_reply', 'button_reply' => ['id' => 'ACT_BOOK', 'title' => 'حجز موعد جديد']],
-        ]);
-        $this->assertSame('CONFIRM_EXISTING_NAME', WhatsappSession::where('phone_number', $phone)->value('current_step'));
-        $this->sendWebhookMessage($phone, [
-            'type' => 'interactive',
-            'interactive' => ['type' => 'button_reply', 'button_reply' => ['id' => 'NAME_KEEP', 'title' => 'نعم، نفس الاسم']],
         ]);
         $this->assertSame('KVKK_CONSENT', WhatsappSession::where('phone_number', $phone)->value('current_step'));
 
@@ -275,10 +263,21 @@ class WhatsAppWebhookAndBotTest extends TestCase
         }
 
         $phone = '905556667788';
-        Patient::create([
+        $patient = Patient::create([
             'phone_number' => $phone,
-            'last_registered_name' => 'سارة أحمد',
+            'last_registered_name' => 'Sara Ahmad',
             'kvkk_accepted' => true,
+        ]);
+        PatientConsent::create([
+            'patient_id' => $patient->id,
+            'wa_id' => $phone,
+            'declared_name' => 'Sara Ahmad',
+            'consent_type' => 'kvkk',
+            'policy_version' => 'v1.0',
+            'policy_text_hash' => hash('sha256', 'seed'),
+            'policy_url' => route('kvkk.show', ['version' => 'v1.0']),
+            'status' => 'accepted',
+            'consented_at' => now('UTC'),
         ]);
 
         // 1. Greeting -> MAIN_MENU
@@ -346,7 +345,7 @@ class WhatsAppWebhookAndBotTest extends TestCase
         ]);
         $session = WhatsappSession::where('phone_number', $phone)->firstOrFail();
         $this->assertSame('CONFIRM_BOOKING', $session->current_step);
-        $this->assertSame('سارة أحمد', $session->payload['patient_name'] ?? null);
+        $this->assertSame('Sara Ahmad', $session->payload['patient_name'] ?? null);
 
         // 9. Sending '0' at CONFIRM_BOOKING returns to MAIN_MENU without booking
         $this->sendWebhookMessage($phone, ['type' => 'text', 'text' => ['body' => '0']]);

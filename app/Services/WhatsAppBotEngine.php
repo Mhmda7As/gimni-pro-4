@@ -4,6 +4,7 @@ namespace App\Services;
 
 use App\Models\Appointment;
 use App\Models\Patient;
+use App\Models\PatientConsent;
 use App\Models\Provider;
 use App\Models\Setting;
 use App\Models\Specialty;
@@ -24,13 +25,20 @@ class WhatsAppBotEngine
 
     public function __construct(
         private readonly WhatsAppCloudService $whatsapp,
-        private readonly BookingService $bookingService
+        private readonly BookingService $bookingService,
+        private readonly KvkkPolicyService $kvkkPolicy
     ) {}
 
     /**
      * Entry point for every incoming WhatsApp message or interactive reply.
      */
-    public function handleIncoming(string $phoneNumber, string $inputId, string $inputText, ?string $wamid = null): void
+    public function handleIncoming(
+        string $phoneNumber,
+        string $inputId,
+        string $inputText,
+        ?string $wamid = null,
+        ?string $metaTimestamp = null
+    ): void
     {
         $cleanPhone = preg_replace('/\D+/', '', $phoneNumber);
         $clinicName = Setting::getValue('clinic_name', 'العيادة الطبية');
@@ -63,7 +71,7 @@ class WhatsAppBotEngine
 
         // 3. Short transaction with atomic wamid idempotency & pessimistic row lock on the session row.
         // External Meta API calls are queued in $this->outbox and dispatched AFTER commit.
-        $messagesToSend = DB::transaction(function () use ($cleanPhone, $inputId, $inputText, $clinicName, $wamid) {
+        $messagesToSend = DB::transaction(function () use ($cleanPhone, $inputId, $inputText, $clinicName, $wamid, $metaTimestamp) {
             $this->outbox = [];
 
             if ($wamid !== null && $wamid !== '') {
@@ -101,7 +109,7 @@ class WhatsAppBotEngine
             // 4. Route based on current state machine step
             match ($session->current_step) {
                 'MAIN_MENU' => $this->handleMainMenu($cleanPhone, $inputId, $patient, $session, $clinicName),
-                'KVKK_CONSENT' => $this->handleKvkkConsent($cleanPhone, $inputId, $patient, $session),
+                'KVKK_CONSENT' => $this->handleKvkkConsent($cleanPhone, $inputId, $inputText, $patient, $session, $wamid, $metaTimestamp),
                 'SELECT_SPECIALTY' => $this->handleSpecialtySelection($cleanPhone, $inputId, $patient, $session, $clinicName),
                 'SELECT_PROVIDER' => $this->handleProviderSelection($cleanPhone, $inputId, $session),
                 'SELECT_DATE' => $this->handleDateSelection($cleanPhone, $inputId, $session),
@@ -244,25 +252,43 @@ class WhatsAppBotEngine
     private function promptNameStep(string $phone, Patient $patient, WhatsappSession $session): void
     {
         $payload = $session->payload ?? [];
+        $validExistingName = !empty($patient->last_registered_name)
+            ? $this->kvkkPolicy->normalizeAndValidateName((string) $patient->last_registered_name)
+            : null;
 
-        if (!empty($patient->last_registered_name)) {
-            $session->update([
-                'current_step' => 'CONFIRM_EXISTING_NAME',
-                'payload' => $payload,
-            ]);
-
-            $this->queueButtons(
-                $phone,
-                "هل الحجز باسم المريض المسجل لدينا:\n*{$patient->last_registered_name}*؟",
-                [
-                    ['id' => 'NAME_KEEP', 'title' => 'نعم، نفس الاسم'],
-                    ['id' => 'NAME_NEW', 'title' => 'تعديل / اسم آخر'],
-                    ['id' => 'GO_MAIN_MENU', 'title' => 'إلغاء / الرئيسية'],
-                ]
-            );
+        if ($validExistingName !== null) {
+            $this->sendExistingNamePrompt($phone, $validExistingName, $session, $payload);
             return;
         }
 
+        $this->sendNewNamePrompt(
+            $phone,
+            $session,
+            $payload,
+            "يرجى كتابة الاسم الكامل للمريض كما هو مكتوب في الهوية أو جواز السفر (بالأحرف الإنجليزية أو التركية فقط، مثال: Ahmet Yılmaz):"
+        );
+    }
+
+    private function sendExistingNamePrompt(string $phone, string $existingName, WhatsappSession $session, array $payload): void
+    {
+        $session->update([
+            'current_step' => 'CONFIRM_EXISTING_NAME',
+            'payload' => $payload,
+        ]);
+
+        $this->queueButtons(
+            $phone,
+            "هل الحجز باسم المريض المسجل لدينا:\n*{$existingName}*؟",
+            [
+                ['id' => 'NAME_KEEP', 'title' => 'نعم، نفس الاسم'],
+                ['id' => 'NAME_NEW', 'title' => 'تعديل / اسم آخر'],
+                ['id' => 'GO_MAIN_MENU', 'title' => 'إلغاء / الرئيسية'],
+            ]
+        );
+    }
+
+    private function sendNewNamePrompt(string $phone, WhatsappSession $session, array $payload, string $message): void
+    {
         $session->update([
             'current_step' => 'ENTER_NEW_NAME',
             'payload' => $payload,
@@ -270,7 +296,7 @@ class WhatsAppBotEngine
 
         $this->queueButtons(
             $phone,
-            "يرجى كتابة الاسم الكامل للمريض (الاسم والكنية) في رسالة نصية:",
+            $message,
             [
                 ['id' => 'GO_MAIN_MENU', 'title' => 'إلغاء / الرئيسية'],
             ]
@@ -279,37 +305,163 @@ class WhatsAppBotEngine
 
     private function promptKvkkOrSpecialties(string $phone, Patient $patient, WhatsappSession $session, array $payload): void
     {
-        if (!$patient->kvkk_accepted) {
-            $session->update([
-                'current_step' => 'KVKK_CONSENT',
-                'payload' => $payload,
-            ]);
-            $this->queueButtons(
-                $phone,
-                "قبل المتابعة، يرجى الموافقة على سياسة حماية البيانات الشخصية (KVKK) الخاصة بالعيادة لاستخدام بياناتك في تنظيم المواعيد الطبية.",
-                [
-                    ['id' => 'KVKK_YES', 'title' => 'أوافق وأتابع'],
-                    ['id' => 'GO_MAIN_MENU', 'title' => 'إلغاء / الرئيسية'],
-                ],
-                'موافقة KVKK'
-            );
-            return;
-        }
+        $declaredName = (string) ($payload['patient_name'] ?? '');
+        $currentVersion = $this->kvkkPolicy->currentVersion();
 
-        $session->update(['payload' => $payload]);
-        $this->promptSpecialties($phone, $session);
-    }
+        if ($declaredName !== '' && $this->kvkkPolicy->hasActiveConsent($patient, $declaredName, $currentVersion)) {
+            if ($patient->last_registered_name !== $declaredName) {
+                $patient->update(['last_registered_name' => $declaredName]);
+            }
 
-    private function handleKvkkConsent(string $phone, string $inputId, Patient $patient, WhatsappSession $session): void
-    {
-        if ($inputId === 'KVKK_YES') {
-            $patient->update(['kvkk_accepted' => true]);
+            $session->update(['payload' => $payload]);
             $this->promptSpecialties($phone, $session);
             return;
         }
 
-        $this->queueText($phone, "عذراً، لا يمكن إتمام الحجز الإلكتروني دون الموافقة على سياسة حماية البيانات (KVKK).");
-        $session->update(['current_step' => 'MAIN_MENU']);
+        $session->update([
+            'current_step' => 'KVKK_CONSENT',
+            'payload' => $payload,
+        ]);
+
+        $this->sendKvkkPrompt($phone, $declaredName, $currentVersion);
+    }
+
+    private function sendKvkkPrompt(string $phone, string $declaredName, string $version): void
+    {
+        $policyUrl = $this->kvkkPolicy->getPolicyUrl($version);
+
+        $this->queueButtons(
+            $phone,
+            "قبل المتابعة، يرجى مراجعة والموافقة على سياسة حماية البيانات الشخصية (KVKK):\n"
+            . "• الاسم المصرح به: *{$declaredName}*\n"
+            . "• إصدار السياسة: {$version}\n"
+            . "• رابط السياسة: {$policyUrl}\n\n"
+            . "يرجى تأكيد قرارك عبر الأزرار أدناه:",
+            [
+                ['id' => 'KVKK_YES', 'title' => 'أوافق وأتابع'],
+                ['id' => 'KVKK_NO', 'title' => 'لا أوافق'],
+            ],
+            'موافقة KVKK'
+        );
+    }
+
+    private function handleKvkkConsent(
+        string $phone,
+        string $inputId,
+        string $inputText,
+        Patient $patient,
+        WhatsappSession $session,
+        ?string $wamid = null,
+        ?string $metaTimestamp = null
+    ): void {
+        $payload = $session->payload ?? [];
+        $declaredName = (string) ($payload['patient_name'] ?? '');
+
+        if ($declaredName === '') {
+            $this->promptNameStep($phone, $patient, $session);
+            return;
+        }
+
+        $currentVersion = $this->kvkkPolicy->currentVersion();
+
+        if ($inputId === 'KVKK_YES') {
+            $this->recordPatientConsent(
+                $patient,
+                $phone,
+                $declaredName,
+                $currentVersion,
+                'accepted',
+                $wamid,
+                'KVKK_YES',
+                $inputText,
+                $metaTimestamp
+            );
+
+            $patient->update([
+                'kvkk_accepted' => true,
+                'last_registered_name' => $declaredName,
+            ]);
+
+            $this->promptSpecialties($phone, $session);
+            return;
+        }
+
+        if ($inputId === 'KVKK_NO') {
+            $this->recordPatientConsent(
+                $patient,
+                $phone,
+                $declaredName,
+                $currentVersion,
+                'declined',
+                $wamid,
+                'KVKK_NO',
+                $inputText,
+                $metaTimestamp
+            );
+
+            $this->queueText($phone, "عذراً، لا يمكن إتمام الحجز الإلكتروني دون الموافقة على سياسة حماية البيانات (KVKK).");
+            $session->update([
+                'current_step' => 'MAIN_MENU',
+                'payload' => [],
+            ]);
+            return;
+        }
+
+        $this->sendKvkkPrompt($phone, $declaredName, $currentVersion);
+    }
+
+    private function recordPatientConsent(
+        Patient $patient,
+        string $waId,
+        string $declaredName,
+        string $version,
+        string $status,
+        ?string $inboundReplyWamid,
+        string $replyAction,
+        string $replyTitle,
+        ?string $metaTimestamp
+    ): void {
+        $cleanWamid = $inboundReplyWamid !== null && trim($inboundReplyWamid) !== ''
+            ? mb_substr(trim($inboundReplyWamid), 0, 191)
+            : null;
+        $cleanTitle = trim($replyTitle) !== ''
+            ? mb_substr(trim($replyTitle), 0, 80)
+            : null;
+
+        PatientConsent::create([
+            'patient_id' => $patient->id,
+            'wa_id' => mb_substr($waId, 0, 32),
+            'declared_name' => mb_substr($declaredName, 0, 120),
+            'consent_type' => 'kvkk',
+            'policy_version' => mb_substr($version, 0, 20),
+            'policy_text_hash' => $this->kvkkPolicy->getPolicyHash($version),
+            'policy_url' => mb_substr($this->kvkkPolicy->getPolicyUrl($version), 0, 255),
+            'status' => $status,
+            'inbound_reply_wamid' => $cleanWamid,
+            'outbound_prompt_wamid' => null,
+            'reply_action' => $replyAction,
+            'reply_title' => $cleanTitle,
+            'meta_timestamp' => $this->parseMetaTimestamp($metaTimestamp),
+            'consented_at' => now('UTC'),
+        ]);
+    }
+
+    private function parseMetaTimestamp(?string $metaTimestamp): ?Carbon
+    {
+        if ($metaTimestamp === null || trim($metaTimestamp) === '') {
+            return null;
+        }
+
+        $trimmed = trim($metaTimestamp);
+        try {
+            if (ctype_digit($trimmed)) {
+                return Carbon::createFromTimestampUTC((int) $trimmed);
+            }
+
+            return Carbon::parse($trimmed, 'UTC')->utc();
+        } catch (\Throwable) {
+            return null;
+        }
     }
 
     private function promptSpecialties(string $phone, WhatsappSession $session): void
@@ -725,56 +877,75 @@ class WhatsAppBotEngine
     private function handleExistingNameChoice(string $phone, string $inputId, Patient $patient, WhatsappSession $session): void
     {
         $payload = $session->payload ?? [];
+        $validExistingName = !empty($patient->last_registered_name)
+            ? $this->kvkkPolicy->normalizeAndValidateName((string) $patient->last_registered_name)
+            : null;
 
         if ($inputId === 'NAME_KEEP') {
-            $payload['patient_name'] = $patient->last_registered_name;
+            if ($validExistingName === null) {
+                $this->sendNewNamePrompt(
+                    $phone,
+                    $session,
+                    $payload,
+                    "يرجى كتابة الاسم الكامل للمريض كما هو مكتوب في الهوية أو جواز السفر (بالأحرف الإنجليزية أو التركية فقط، مثال: Ahmet Yılmaz):"
+                );
+                return;
+            }
+
+            $payload['patient_name'] = $validExistingName;
             $this->promptKvkkOrSpecialties($phone, $patient, $session, $payload);
             return;
         }
 
-        $session->update([
-            'current_step' => 'ENTER_NEW_NAME',
-            'payload' => $payload,
-        ]);
+        if ($inputId === 'NAME_NEW') {
+            $this->sendNewNamePrompt(
+                $phone,
+                $session,
+                $payload,
+                "يرجى كتابة الاسم الكامل للمريض كما هو مكتوب في الهوية أو جواز السفر (بالأحرف الإنجليزية أو التركية فقط، مثال: Ahmet Yılmaz):"
+            );
+            return;
+        }
 
-        $this->queueButtons(
+        if ($validExistingName !== null) {
+            $this->sendExistingNamePrompt($phone, $validExistingName, $session, $payload);
+            return;
+        }
+
+        $this->sendNewNamePrompt(
             $phone,
-            "يرجى كتابة الاسم الكامل للمريض في رسالة نصية:",
-            [
-                ['id' => 'GO_MAIN_MENU', 'title' => 'إلغاء / الرئيسية'],
-            ]
+            $session,
+            $payload,
+            "يرجى كتابة الاسم الكامل للمريض كما هو مكتوب في الهوية أو جواز السفر (بالأحرف الإنجليزية أو التركية فقط، مثال: Ahmet Yılmaz):"
         );
     }
 
     private function handleNewNameInput(string $phone, string $inputId, string $inputText, Patient $patient, WhatsappSession $session): void
     {
-        if (preg_match('/^(ACT_|KVKK_|SPEC_|PROV_|DATE_|PERIOD_|SLOT_|NAME_|CONFIRM_|CANCEL_|BACK_|GO_)/', $inputId)) {
-            $this->queueButtons(
-                $phone,
-                "يرجى كتابة الاسم الكامل للمريض (الاسم والكنية) في رسالة نصية:",
-                [
-                    ['id' => 'GO_MAIN_MENU', 'title' => 'إلغاء / الرئيسية'],
-                ]
-            );
-            return;
-        }
-
-        $cleanName = trim($inputText);
-        if (mb_strlen($cleanName) < 3) {
-            $this->queueButtons(
-                $phone,
-                "يرجى إدخال اسم صحيح وكامل (3 أحرف على الأقل):",
-                [
-                    ['id' => 'GO_MAIN_MENU', 'title' => 'إلغاء / الرئيسية'],
-                ]
-            );
-            return;
-        }
-
-        $patient->update(['last_registered_name' => $cleanName]);
-
         $payload = $session->payload ?? [];
-        $payload['patient_name'] = $cleanName;
+
+        if (preg_match('/^(ACT_|KVKK_|SPEC_|PROV_|DATE_|PERIOD_|SLOT_|NAME_|CONFIRM_|CANCEL_|BACK_|GO_)/', $inputId)) {
+            $this->sendNewNamePrompt(
+                $phone,
+                $session,
+                $payload,
+                "يرجى كتابة الاسم الكامل للمريض كما هو مكتوب في الهوية أو جواز السفر (بالأحرف الإنجليزية أو التركية فقط، مثال: Ahmet Yılmaz):"
+            );
+            return;
+        }
+
+        $validName = $this->kvkkPolicy->normalizeAndValidateName($inputText);
+        if ($validName === null) {
+            $this->sendNewNamePrompt(
+                $phone,
+                $session,
+                $payload,
+                "يرجى إدخال الاسم الكامل (الاسم والكنية) بالأحرف الإنجليزية أو التركية فقط كما هو في الهوية أو جواز السفر، بدون أحرف عربية أو أرقام أو رموز (مثال: Ahmet Yılmaz):"
+            );
+            return;
+        }
+
+        $payload['patient_name'] = $validName;
 
         $this->promptKvkkOrSpecialties($phone, $patient, $session, $payload);
     }

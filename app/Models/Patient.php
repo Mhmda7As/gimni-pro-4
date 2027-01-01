@@ -34,6 +34,11 @@ class Patient extends Model
         return $this->hasMany(Appointment::class);
     }
 
+    public function consents(): HasMany
+    {
+        return $this->hasMany(PatientConsent::class);
+    }
+
     public function isCurrentlyBanned(): bool
 {
     if (!$this->is_banned) {

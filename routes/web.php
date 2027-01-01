@@ -7,6 +7,7 @@ use App\Http\Controllers\Web\AuthController;
 use App\Http\Controllers\Web\ClinicSetupController;
 use App\Http\Controllers\Web\DailyDeskController;
 use App\Http\Controllers\Web\FinanceController;
+use App\Http\Controllers\Web\KvkkController;
 use App\Http\Controllers\Web\ScheduleController;
 use Illuminate\Support\Facades\Route;
 
@@ -21,6 +22,9 @@ Route::get('/', function () {
         default      => redirect()->route('desk.index'),
     };
 });
+
+Route::get('/kvkk', [KvkkController::class, 'current'])->name('kvkk.current');
+Route::get('/kvkk/{version}', [KvkkController::class, 'show'])->name('kvkk.show');
 
 // مسارات المصادقة
 Route::middleware('guest')->group(function () {

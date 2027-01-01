@@ -144,7 +144,7 @@ class ProductionReadinessTest extends TestCase
 
         $engine->handleIncoming($phone, 'hi', 'hi', 'wamid.SEQ_1');
         $engine->handleIncoming($phone, 'ACT_BOOK', 'حجز', 'wamid.SEQ_2');
-        $engine->handleIncoming($phone, '', 'أحمد علي', 'wamid.SEQ_3');
+        $engine->handleIncoming($phone, 'Ahmet Yilmaz', 'Ahmet Yilmaz', 'wamid.SEQ_3');
         $engine->handleIncoming($phone, 'KVKK_YES', 'أوافق', 'wamid.SEQ_4');
 
         $session = WhatsappSession::where('phone_number', $phone)->firstOrFail();
