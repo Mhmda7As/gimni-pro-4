@@ -43,6 +43,10 @@ Route::middleware(['auth', 'role:admin,secretary'])->group(function () {
     // 1. اليومية (Daily Desk)
     Route::get('/daily-desk', [DailyDeskController::class, 'index'])->name('desk.index');
     Route::post('/daily-desk/quick-book', [DailyDeskController::class, 'quickStore'])->name('desk.quick-book');
+    Route::get('/daily-desk/appointments/{appointment}/kvkk-print', [DailyDeskController::class, 'kvkkPrint'])->name('desk.kvkk-print');
+    Route::post('/daily-desk/appointments/{appointment}/check-in', [DailyDeskController::class, 'checkIn'])->name('desk.check-in');
+    Route::post('/daily-desk/appointments/{appointment}/resend-wa', [DailyDeskController::class, 'resendWhatsApp'])->name('desk.resend-wa');
+    Route::post('/daily-desk/appointments/{appointment}/mark-phone-notified', [DailyDeskController::class, 'markPhoneNotified'])->name('desk.mark-phone-notified');
     Route::patch('/daily-desk/appointments/{appointment}/status', [DailyDeskController::class, 'updateStatus'])->name('desk.status');
     Route::patch('/daily-desk/appointments/{appointment}/payment', [DailyDeskController::class, 'updatePayment'])->name('desk.payment');
     Route::patch('/daily-desk/patients/{patient}/ban', [DailyDeskController::class, 'toggleBan'])->name('desk.ban');

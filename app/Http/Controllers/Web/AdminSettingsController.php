@@ -35,6 +35,8 @@ class AdminSettingsController extends Controller
             'auto_ban_no_show_limit'        => Setting::getValue('auto_ban_no_show_limit', '3'),
             'auto_ban_days'                 => Setting::getValue('auto_ban_days', '30'),
             'cancellation_cooldown_minutes' => Setting::getValue('cancellation_cooldown_minutes', '10'),
+            'reminders_enabled'             => Setting::getValue('reminders_enabled', '0'),
+            'reminder_wave_times'           => json_decode(Setting::getValue('reminder_wave_times', '["09:00","14:00"]'), true) ?: [],
         ];
 
         // 3. قائمة حسابات موظفي النظام (مدير، سكرتير، محاسب)
@@ -65,7 +67,25 @@ class AdminSettingsController extends Controller
             'auto_ban_no_show_limit'        => ['required', 'integer', 'min:1', 'max:20'],
             'auto_ban_days'                 => ['required', 'integer', 'min:1', 'max:365'],
             'cancellation_cooldown_minutes' => ['required', 'integer', 'min:0', 'max:120'],
+            'reminders_enabled'             => ['nullable', 'boolean'],
+            'reminder_wave_times'           => ['nullable', 'array', 'max:6'],
+            'reminder_wave_times.*'         => ['required', 'date_format:H:i'],
         ]);
+
+        $rawWaves = $data['reminder_wave_times'] ?? [];
+        $uniqueWaves = array_values(array_unique(array_map('trim', $rawWaves)));
+        sort($uniqueWaves);
+
+        for ($i = 1; $i < count($uniqueWaves); $i++) {
+            [$prevH, $prevM] = array_map('intval', explode(':', $uniqueWaves[$i - 1]));
+            [$currH, $currM] = array_map('intval', explode(':', $uniqueWaves[$i]));
+            $diffMinutes = ($currH * 60 + $currM) - ($prevH * 60 + $prevM);
+            if ($diffMinutes < 15) {
+                return back()->withErrors([
+                    'reminder_wave_times' => 'يجب أن لا تقل الفاصل الزمني بين موجات التذكير عن 15 دقيقة.',
+                ])->withInput();
+            }
+        }
 
         $newSettings = [
             'clinic_name'                   => $data['clinic_name'],
@@ -74,6 +94,8 @@ class AdminSettingsController extends Controller
             'auto_ban_no_show_limit'        => (string) $data['auto_ban_no_show_limit'],
             'auto_ban_days'                 => (string) $data['auto_ban_days'],
             'cancellation_cooldown_minutes' => (string) $data['cancellation_cooldown_minutes'],
+            'reminders_enabled'             => $request->boolean('reminders_enabled') ? '1' : '0',
+            'reminder_wave_times'           => json_encode($uniqueWaves),
         ];
 
         $lastSettingModel = null;

@@ -15,6 +15,9 @@ class PatientConsent extends Model
         'wa_id',
         'declared_name',
         'consent_type',
+        'consent_channel',
+        'recorded_by_user_id',
+        'paper_ref',
         'policy_version',
         'policy_text_hash',
         'policy_url',
@@ -50,5 +53,10 @@ class PatientConsent extends Model
     public function patient(): BelongsTo
     {
         return $this->belongsTo(Patient::class);
+    }
+
+    public function recordedBy(): BelongsTo
+    {
+        return $this->belongsTo(User::class, 'recorded_by_user_id');
     }
 }

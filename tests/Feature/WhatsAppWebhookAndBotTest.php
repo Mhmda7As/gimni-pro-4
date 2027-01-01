@@ -355,6 +355,10 @@ class WhatsAppWebhookAndBotTest extends TestCase
 
     private function sendWebhookMessage(string $from, array $message): void
     {
+        if (!isset($message['id'])) {
+            $message['id'] = 'wamid.test.' . uniqid('', true);
+        }
+
         $body = json_encode([
             'entry' => [[
                 'changes' => [[

@@ -2,8 +2,13 @@
 
 namespace App\Services;
 
+use App\Enums\BookingSource;
+use App\Enums\ConsentChannel;
+use App\Enums\ConsentState;
+use App\Enums\WaNotifyStatus;
 use App\Models\Appointment;
 use App\Models\Patient;
+use App\Models\PatientConsent;
 use App\Models\Setting;
 use App\Models\TimeSlot;
 use DomainException;
@@ -34,30 +39,116 @@ class BookingService
             ->first();
     }
 
+    public function bookDeskPaperSlot(
+        int $patientId,
+        int $timeSlotId,
+        string $declaredName,
+        ?string $waId,
+        string $policyVersion,
+        string $policyTextHash,
+        string $policyUrl,
+        ?int $actorUserId = null,
+        ?string $staffComment = null
+    ): Appointment {
+        return $this->bookSlot(
+            $patientId,
+            $timeSlotId,
+            'حجز حضوري من الاستقبال',
+            $actorUserId,
+            BookingSource::DeskInPerson,
+            false,
+            null,
+            $staffComment,
+            [
+                'declared_name' => $declaredName,
+                'wa_id' => $waId,
+                'policy_version' => $policyVersion,
+                'policy_text_hash' => $policyTextHash,
+                'policy_url' => $policyUrl,
+            ]
+        );
+    }
+
     /**
      * Atomically book a time slot for a patient with row-level locking.
+     *
+     * @param array{declared_name: string, wa_id: ?string, policy_version: string, policy_text_hash: string, policy_url: string}|null $paperConsent
      */
     public function bookSlot(
         int $patientId,
         int $timeSlotId,
         ?string $notes = null,
-        ?int $actorUserId = null
+        ?int $actorUserId = null,
+        BookingSource $source = BookingSource::Whatsapp,
+        bool $allowPendingConsent = false,
+        ?int $patientConsentId = null,
+        ?string $staffComment = null,
+        ?array $paperConsent = null
     ): Appointment {
         // 1. Check global booking switch
         if (Setting::getValue('global_booking_enabled', '1') !== '1') {
             throw new DomainException('Booking is currently disabled globally.');
         }
 
-        return DB::transaction(function () use ($patientId, $timeSlotId, $notes, $actorUserId) {
+        if ($paperConsent !== null && $source !== BookingSource::DeskInPerson) {
+            throw new DomainException('Paper consent can only be used for desk in-person bookings.');
+        }
+
+        if ($allowPendingConsent && $source !== BookingSource::Phone) {
+            throw new DomainException('Pending consent is only allowed for phone bookings.');
+        }
+
+        return DB::transaction(function () use (
+            $patientId,
+            $timeSlotId,
+            $notes,
+            $actorUserId,
+            $source,
+            $allowPendingConsent,
+            $patientConsentId,
+            $staffComment,
+            $paperConsent
+        ) {
             $patient = Patient::lockForUpdate()->findOrFail($patientId);
 
-            // 2. Verify patient ban & KVKK status
+            // 2. Verify patient ban & KVKK consent boundary
             if ($patient->isCurrentlyBanned()) {
                 throw new DomainException('Patient is currently banned from booking.');
             }
 
-            if (!$patient->kvkk_accepted) {
-                throw new DomainException('KVKK consent must be accepted before booking.');
+            $consentState = ConsentState::PendingCheckin;
+            $resolvedConsentId = null;
+
+            if (!$allowPendingConsent && $paperConsent === null) {
+                if (!$patientConsentId) {
+                    throw new DomainException('Active accepted KVKK consent record is required before booking.');
+                }
+
+                $consent = PatientConsent::where('id', $patientConsentId)
+                    ->where('patient_id', $patient->id)
+                    ->where('status', 'accepted')
+                    ->first();
+
+                if (!$consent) {
+                    throw new DomainException('Valid accepted KVKK consent record not found for this patient.');
+                }
+
+                $latestSameScope = PatientConsent::where('patient_id', $patient->id)
+                    ->where('consent_type', $consent->consent_type)
+                    ->where('policy_version', $consent->policy_version)
+                    ->where('declared_name', $consent->declared_name)
+                    ->orderByDesc('consented_at')
+                    ->orderByDesc('id')
+                    ->first();
+
+                if (!$latestSameScope || $latestSameScope->status !== 'accepted') {
+                    throw new DomainException('KVKK consent is no longer active for this patient.');
+                }
+
+                $resolvedConsentId = $consent->id;
+                $consentState = $consent->consent_channel === ConsentChannel::DeskPaper->value
+                    ? ConsentState::VerifiedPaper
+                    : ConsentState::VerifiedDigital;
             }
 
             // 3. Lock the TimeSlot row to prevent double-booking under high concurrency
@@ -110,6 +201,7 @@ class BookingService
             ]);
 
             // 7. Create appointment record
+            $isDeskInPerson = $source === BookingSource::DeskInPerson;
             $appointment = Appointment::create([
                 'patient_id' => $patient->id,
                 'provider_id' => $slot->provider_id,
@@ -117,10 +209,50 @@ class BookingService
                 'appointment_date' => $slot->date->toDateString(),
                 'start_time' => $slot->start_time,
                 'status' => 'scheduled',
+                'booking_source' => $source->value,
+                'consent_state' => $consentState->value,
+                'patient_consent_id' => $resolvedConsentId,
+                'id_verified_at' => $isDeskInPerson && !$allowPendingConsent ? now() : null,
+                'checked_in_at' => $isDeskInPerson && !$allowPendingConsent ? now() : null,
+                'checked_in_by_user_id' => $isDeskInPerson && !$allowPendingConsent ? $actorUserId : null,
+                'wa_notify_status' => WaNotifyStatus::None->value,
                 'payment_amount' => 0.00,
                 'is_archived' => false,
                 'notes' => $notes,
+                'staff_comment' => $staffComment !== null ? mb_substr(trim($staffComment), 0, 255) : null,
             ]);
+
+            if ($paperConsent !== null) {
+                $consent = PatientConsent::create([
+                    'patient_id'          => $patient->id,
+                    'wa_id'               => $paperConsent['wa_id'],
+                    'declared_name'       => $paperConsent['declared_name'],
+                    'consent_type'        => 'kvkk',
+                    'consent_channel'     => ConsentChannel::DeskPaper->value,
+                    'recorded_by_user_id' => $actorUserId,
+                    'paper_ref'           => sprintf(
+                        'KVKK-%s-A%05d',
+                        $appointment->appointment_date->toDateString(),
+                        $appointment->id
+                    ),
+                    'policy_version'      => $paperConsent['policy_version'],
+                    'policy_text_hash'    => $paperConsent['policy_text_hash'],
+                    'policy_url'          => $paperConsent['policy_url'],
+                    'status'              => 'accepted',
+                    'inbound_reply_wamid' => null,
+                    'consented_at'        => now('UTC'),
+                ]);
+
+                $patient->update([
+                    'last_registered_name' => $paperConsent['declared_name'],
+                    'kvkk_accepted'        => true,
+                ]);
+
+                $appointment->update([
+                    'consent_state'      => ConsentState::VerifiedPaper->value,
+                    'patient_consent_id' => $consent->id,
+                ]);
+            }
 
             AuditLoggerService::log(
                 'appointment_booked',
@@ -156,7 +288,6 @@ class BookingService
 
             $appointment->update([
                 'status' => 'cancelled',
-                'notes' => $reason ? trim(($appointment->notes ? $appointment->notes . ' | ' : '') . "Cancel reason: {$reason}") : $appointment->notes,
             ]);
 
             if ($appointment->time_slot_id) {
@@ -168,10 +299,17 @@ class BookingService
                 }
             }
 
+            $newValues = $appointment->fresh()->toArray();
+            if ($reason !== null && trim($reason) !== '') {
+                $newValues['cancel_reason'] = mb_substr(trim($reason), 0, 250);
+            }
+
             AuditLoggerService::log(
                 'appointment_cancelled',
-                $appointment,$oldValues,
-                $appointment->fresh()->toArray(),$actorUserId
+                $appointment,
+                $oldValues,
+                $newValues,
+                $actorUserId
             );
 
             return $appointment;

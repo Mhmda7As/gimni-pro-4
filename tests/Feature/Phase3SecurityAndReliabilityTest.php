@@ -2,7 +2,9 @@
 
 namespace Tests\Feature;
 
+use App\Enums\BookingSource;
 use App\Models\Patient;
+use App\Models\PatientConsent;
 use App\Models\Provider;
 use App\Models\Specialty;
 use App\Models\TimeSlot;
@@ -91,28 +93,17 @@ class Phase3SecurityAndReliabilityTest extends TestCase
         ]);
     }
 
-    public function test_task1_failed_processing_releases_wamid_for_safe_retry(): void
+    public function test_task1_failed_processing_keeps_committed_wamid_and_returns_200(): void
     {
-        $attempts = 0;
         $cloudMock = Mockery::mock(WhatsAppCloudService::class);
         $cloudMock->shouldReceive('sendButtons')
-            ->twice()
-            ->andReturnUsing(function () use (&$attempts) {
-                $attempts++;
-                if ($attempts === 1) {
-                    throw new RuntimeException('Simulated transient Meta API failure');
-                }
-                return true;
-            });
+            ->once()
+            ->andThrow(new RuntimeException('Simulated transient Meta API failure'));
         $this->app->instance(WhatsAppCloudService::class, $cloudMock);
 
         $payload = $this->webhookPayload('wamid.retry.3001', '905554443322', 'مرحبا');
 
-        // First attempt fails -> wamid record must be deleted so Meta can retry
-        $this->postJson('/api/whatsapp/webhook', $payload)->assertStatus(500);
-        $this->assertDatabaseMissing('whatsapp_processed_messages', ['wamid' => 'wamid.retry.3001']);
-
-        // Second attempt (Meta retry) succeeds cleanly
+        // Post-commit Meta failure must not roll back or delete committed wamid, and must return 200 to Meta
         $this->postJson('/api/whatsapp/webhook', $payload)->assertStatus(200);
         $this->assertDatabaseHas('whatsapp_processed_messages', [
             'wamid' => 'wamid.retry.3001',
@@ -138,8 +129,19 @@ class Phase3SecurityAndReliabilityTest extends TestCase
             'status' => 'available',
         ]);
         $patient = Patient::create(['phone_number' => '905551234567', 'kvkk_accepted' => true]);
+        $consent = PatientConsent::create([
+            'patient_id' => $patient->id,
+            'wa_id' => $patient->phone_number,
+            'declared_name' => 'Test Patient',
+            'consent_type' => 'kvkk',
+            'policy_version' => 'v1.0',
+            'policy_text_hash' => hash('sha256', 'test'),
+            'policy_url' => 'http://localhost/kvkk/v1.0',
+            'status' => 'accepted',
+            'consented_at' => now('UTC'),
+        ]);
 
-        app(BookingService::class)->bookSlot($patient->id, $slot->id);
+        app(BookingService::class)->bookSlot($patient->id, $slot->id, null, null, BookingSource::Whatsapp, false, $consent->id);
 
         // Attempt to make booked slot available
         $this->actingAs($admin)
@@ -184,7 +186,18 @@ class Phase3SecurityAndReliabilityTest extends TestCase
 
         // Normal booking + cancellation still enforces cooldown
         $patient = Patient::create(['phone_number' => '905557654321', 'kvkk_accepted' => true]);
-        $apt = app(BookingService::class)->bookSlot($patient->id, $slot->id);
+        $consent = PatientConsent::create([
+            'patient_id' => $patient->id,
+            'wa_id' => $patient->phone_number,
+            'declared_name' => 'Test Patient Two',
+            'consent_type' => 'kvkk',
+            'policy_version' => 'v1.0',
+            'policy_text_hash' => hash('sha256', 'test'),
+            'policy_url' => 'http://localhost/kvkk/v1.0',
+            'status' => 'accepted',
+            'consented_at' => now('UTC'),
+        ]);
+        $apt = app(BookingService::class)->bookSlot($patient->id, $slot->id, null, null, BookingSource::Whatsapp, false, $consent->id);
         app(BookingService::class)->cancelAppointment($apt->id);
 
         $this->assertSame('cooldown', $slot->fresh()->status);

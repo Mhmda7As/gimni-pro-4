@@ -201,6 +201,53 @@
             </div>
         </div>
 
+        <div class="pt-4 border-t border-slate-100 space-y-3">
+            <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div>
+                    <h4 class="font-bold text-sm text-slate-800">موجات التذكير اليومية عبر واتساب</h4>
+                    <p class="text-xs text-slate-500 mt-0.5">
+                        تُرسل التذكيرات للمواعيد النشطة الموثقة بموافقة KVKK فقط (تُستثنى الحجوزات الهاتفية بانتظار التحقق). كل موجة تغطي الفترة من وقتها حتى وقت الموجة التالية، والموجة الأخيرة تغطي حتى نهاية اليوم (23:59). المواعيد قبل الموجة الأولى لا تستلم تذكيراً صباحياً.
+                    </p>
+                </div>
+
+                <label class="inline-flex items-center gap-2 px-3 py-2 rounded-lg border border-slate-200 bg-slate-50 cursor-pointer shrink-0">
+                    <input type="checkbox" name="reminders_enabled" value="1"
+                           @checked($settings['reminders_enabled'] === '1')
+                           class="w-4 h-4 rounded text-teal-600">
+                    <span class="text-xs font-bold text-slate-800">تفعيل التذكيرات اليومية</span>
+                </label>
+            </div>
+
+            <div id="reminder-waves-container" class="flex flex-wrap gap-2 items-center">
+                @foreach($settings['reminder_wave_times'] as $wave)
+                    <div class="wave-row inline-flex items-center gap-1 bg-slate-50 border border-slate-200 rounded-lg px-2 py-1">
+                        <input type="time" name="reminder_wave_times[]" value="{{ $wave }}" required
+                               class="bg-transparent text-sm font-mono outline-none">
+                        <button type="button" onclick="this.closest('.wave-row').remove()" class="text-red-600 hover:text-red-800 text-xs font-bold px-1">✕</button>
+                    </div>
+                @endforeach
+                <button type="button" id="add-wave-btn"
+                        class="px-3 py-1.5 rounded-lg bg-teal-50 hover:bg-teal-100 text-teal-800 text-xs font-bold border border-teal-200 cursor-pointer">
+                    + إضافة موجة
+                </button>
+            </div>
+        </div>
+
+        <script>
+            document.getElementById('add-wave-btn')?.addEventListener('click', function () {
+                const container = document.getElementById('reminder-waves-container');
+                if (container.querySelectorAll('.wave-row').length >= 6) {
+                    alert('الحد الأقصى 6 موجات يومياً.');
+                    return;
+                }
+                const div = document.createElement('div');
+                div.className = 'wave-row inline-flex items-center gap-1 bg-slate-50 border border-slate-200 rounded-lg px-2 py-1';
+                div.innerHTML = '<input type="time" name="reminder_wave_times[]" value="12:00" required class="bg-transparent text-sm font-mono outline-none">'
+                    + '<button type="button" onclick="this.closest(\'.wave-row\').remove()" class="text-red-600 hover:text-red-800 text-xs font-bold px-1">✕</button>';
+                container.insertBefore(div, this);
+            });
+        </script>
+
         <div class="flex justify-end pt-2">
             <button type="submit"
                     class="bg-teal-700 hover:bg-teal-800 text-white font-bold px-6 py-2.5 rounded-lg text-sm transition cursor-pointer">

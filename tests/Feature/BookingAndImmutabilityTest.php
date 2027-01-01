@@ -2,8 +2,10 @@
 
 namespace Tests\Feature;
 
+use App\Enums\BookingSource;
 use App\Models\Appointment;
 use App\Models\Patient;
+use App\Models\PatientConsent;
 use App\Models\Provider;
 use App\Models\ProviderSchedule;
 use App\Models\Specialty;
@@ -25,6 +27,7 @@ class BookingAndImmutabilityTest extends TestCase
     private User $secretary;
     private Provider $provider;
     private Patient $patient;
+    private PatientConsent $patientConsent;
 
     protected function setUp(): void
     {
@@ -58,6 +61,23 @@ class BookingAndImmutabilityTest extends TestCase
             'last_registered_name' => 'Ahmad Test',
             'kvkk_accepted' => true,
         ]);
+
+        $this->patientConsent = $this->createConsent($this->patient);
+    }
+
+    private function createConsent(Patient $patient): PatientConsent
+    {
+        return PatientConsent::create([
+            'patient_id' => $patient->id,
+            'wa_id' => $patient->phone_number,
+            'declared_name' => $patient->last_registered_name ?? 'Test Patient',
+            'consent_type' => 'kvkk',
+            'policy_version' => 'v1.0',
+            'policy_text_hash' => hash('sha256', 'test'),
+            'policy_url' => 'http://localhost/kvkk/v1.0',
+            'status' => 'accepted',
+            'consented_at' => now('UTC'),
+        ]);
     }
 
     public function test_double_booking_same_slot_is_prevented(): void
@@ -76,13 +96,14 @@ class BookingAndImmutabilityTest extends TestCase
             'last_registered_name' => 'Second Patient',
             'kvkk_accepted' => true,
         ]);
+        $secondConsent = $this->createConsent($secondPatient);
 
-        $apt = $this->bookingService->bookSlot($this->patient->id, $slot->id);
+        $apt = $this->bookingService->bookSlot($this->patient->id, $slot->id, null, null, BookingSource::Whatsapp, false, $this->patientConsent->id);
         $this->assertEquals('scheduled', $apt->status);
         $this->assertEquals('booked', $slot->fresh()->status);
 
         $this->expectException(DomainException::class);
-        $this->bookingService->bookSlot($secondPatient->id, $slot->id);
+        $this->bookingService->bookSlot($secondPatient->id, $slot->id, null, null, BookingSource::Whatsapp, false, $secondConsent->id);
     }
 
     public function test_cancellation_triggers_10_minute_cooldown_and_releases_after_10_minutes(): void
@@ -96,7 +117,7 @@ class BookingAndImmutabilityTest extends TestCase
             'status' => 'available',
         ]);
 
-        $appointment = $this->bookingService->bookSlot($this->patient->id, $slot->id);
+        $appointment = $this->bookingService->bookSlot($this->patient->id, $slot->id, null, null, BookingSource::Whatsapp, false, $this->patientConsent->id);
 
         // Cancel at T=0
         $this->bookingService->cancelAppointment($appointment->id, 'Patient requested');
@@ -112,9 +133,10 @@ class BookingAndImmutabilityTest extends TestCase
             'last_registered_name' => 'Other Patient',
             'kvkk_accepted' => true,
         ]);
+        $otherConsent = $this->createConsent($otherPatient);
 
         try {
-            $this->bookingService->bookSlot($otherPatient->id, $slot->id);
+            $this->bookingService->bookSlot($otherPatient->id, $slot->id, null, null, BookingSource::Whatsapp, false, $otherConsent->id);
             $this->fail('Expected DomainException during cooldown.');
         } catch (DomainException $e) {
             $this->assertStringContainsString('no longer available', $e->getMessage());
@@ -129,7 +151,7 @@ class BookingAndImmutabilityTest extends TestCase
         $this->assertNull($slot->available_at);
 
         // Now booking succeeds
-        $newApt = $this->bookingService->bookSlot($otherPatient->id, $slot->id);
+        $newApt = $this->bookingService->bookSlot($otherPatient->id, $slot->id, null, null, BookingSource::Whatsapp, false, $otherConsent->id);
         $this->assertEquals('scheduled', $newApt->status);
     }
 
@@ -145,7 +167,7 @@ class BookingAndImmutabilityTest extends TestCase
                 'end_time' => sprintf('%02d:30:00', 10 + $i),
                 'status' => 'available',
             ]);
-            $apt = $this->bookingService->bookSlot($this->patient->id, $slot->id);
+            $apt = $this->bookingService->bookSlot($this->patient->id, $slot->id, null, null, BookingSource::Whatsapp, false, $this->patientConsent->id);
             $this->bookingService->markAsNoShow($apt->id, $this->secretary->id);
         }
 
@@ -164,7 +186,7 @@ class BookingAndImmutabilityTest extends TestCase
         ]);
 
         $this->expectException(DomainException::class);
-        $this->bookingService->bookSlot($this->patient->id, $fourthSlot->id);
+        $this->bookingService->bookSlot($this->patient->id, $fourthSlot->id, null, null, BookingSource::Whatsapp, false, $this->patientConsent->id);
     }
 
     public function test_past_date_appointment_cannot_be_edited_via_web_api_or_service(): void
@@ -225,7 +247,9 @@ class BookingAndImmutabilityTest extends TestCase
 
         $this->actingAs($this->secretary)
             ->post('/daily-desk/quick-book', [
-                'name' => 'خالد العلي',
+                'booking_source' => 'desk_in_person',
+                'consent_mode' => 'desk_paper',
+                'name' => 'Khalid Alali',
                 'phone' => '+90 555 000 1122',
                 'time_slot_id' => $slot->id,
             ])
@@ -233,13 +257,13 @@ class BookingAndImmutabilityTest extends TestCase
 
         $this->assertDatabaseHas('patients', [
             'phone_number' => '905550001122',
-            'last_registered_name' => 'خالد العلي',
+            'last_registered_name' => 'Khalid Alali',
         ]);
 
         $this->actingAs($this->secretary)
             ->get('/daily-desk')
             ->assertOk()
-            ->assertSee('خالد العلي');
+            ->assertSee('Khalid Alali');
 
         // Archive search by patient name & phone
         $this->actingAs($this->secretary)

@@ -194,8 +194,11 @@ class ExcelAppointmentController extends Controller
             'doctor_unit'  => $app->provider->name ?? '-',
             'specialty'    => $app->provider->specialty->name ?? '-',
             'payment'      => (float) ($app->payment_amount ?? 0),
-            'archived'     => (bool) ($app->is_archived ?? false),
-            'notes'        => $app->notes ?? '',
+            'archived'         => (bool) ($app->is_archived ?? false),
+            'booking_source'   => $app->booking_source ?? 'whatsapp',
+            'consent_state'    => $app->consent_state ?? 'verified_digital',
+            'wa_notify_status' => $app->wa_notify_status ?? 'none',
+            'notes'            => $app->notes ?? '',
         ];
     }
 }

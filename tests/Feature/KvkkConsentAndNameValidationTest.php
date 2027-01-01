@@ -474,9 +474,7 @@ class KvkkConsentAndNameValidationTest extends TestCase
 
     private function sendWebhookMessage(string $from, array $message, ?string $wamid = null, ?string $timestamp = null): void
     {
-        if ($wamid !== null) {
-            $message['id'] = $wamid;
-        }
+        $message['id'] = $wamid ?? ('wamid.test.' . uniqid('', true));
         if ($timestamp !== null) {
             $message['timestamp'] = $timestamp;
         }

@@ -2,10 +2,12 @@
 
 namespace Tests\Feature;
 
+use App\Enums\BookingSource;
 use App\Jobs\SendWhatsAppMessageJob;
 use App\Models\Appointment;
 use App\Models\AuditLog;
 use App\Models\Patient;
+use App\Models\PatientConsent;
 use App\Models\Provider;
 use App\Models\Setting;
 use App\Models\Specialty;
@@ -166,8 +168,19 @@ class ProductionReadinessTest extends TestCase
             'last_registered_name' => 'Booked Patient',
             'kvkk_accepted' => true,
         ]);
+        $consent = PatientConsent::create([
+            'patient_id' => $patient->id,
+            'wa_id' => $patient->phone_number,
+            'declared_name' => 'Booked Patient',
+            'consent_type' => 'kvkk',
+            'policy_version' => 'v1.0',
+            'policy_text_hash' => hash('sha256', 'test'),
+            'policy_url' => 'http://localhost/kvkk/v1.0',
+            'status' => 'accepted',
+            'consented_at' => now('UTC'),
+        ]);
 
-        app(BookingService::class)->bookSlot($patient->id, $this->slot->id);
+        app(BookingService::class)->bookSlot($patient->id, $this->slot->id, null, null, BookingSource::Whatsapp, false, $consent->id);
 
         $this->actingAs($admin)
             ->patchJson(route('schedules.slots.update', $this->slot->id), ['action' => 'make_available'])
@@ -187,6 +200,7 @@ class ProductionReadinessTest extends TestCase
             'services.whatsapp.sandbox' => false,
             'services.whatsapp.access_token' => 'real_looking_token_123',
             'services.whatsapp.phone_number_id' => '123456789',
+            'services.whatsapp.interactive_send_mode' => 'queue',
         ]);
 
         $patient = Patient::create([
@@ -194,10 +208,25 @@ class ProductionReadinessTest extends TestCase
             'last_registered_name' => 'Queue Patient',
             'kvkk_accepted' => true,
         ]);
+        $consent = PatientConsent::create([
+            'patient_id' => $patient->id,
+            'wa_id' => $patient->phone_number,
+            'declared_name' => 'Queue Patient',
+            'consent_type' => 'kvkk',
+            'policy_version' => 'v1.0',
+            'policy_text_hash' => hash('sha256', 'test'),
+            'policy_url' => 'http://localhost/kvkk/v1.0',
+            'status' => 'accepted',
+            'consented_at' => now('UTC'),
+        ]);
         WhatsappSession::create([
             'phone_number' => '905557776655',
             'current_step' => 'CONFIRM_BOOKING',
-            'payload' => ['time_slot_id' => $this->slot->id, 'patient_name' => 'Queue Patient'],
+            'payload' => [
+                'time_slot_id' => $this->slot->id,
+                'patient_name' => 'Queue Patient',
+                'patient_consent_id' => $consent->id,
+            ],
         ]);
 
         app(WhatsAppBotEngine::class)->handleIncoming('905557776655', 'CONFIRM_YES', 'CONFIRM_YES', 'wamid.QUEUE_1');
@@ -210,10 +239,10 @@ class ProductionReadinessTest extends TestCase
         ]);
         Queue::assertPushed(SendWhatsAppMessageJob::class, 1);
 
-        // Simulate Meta API 500 failure on first attempt, then 200 on retry
+        // Simulate Meta API 503 (transient) failure on first attempt, then 200 on retry
         Http::fake([
             'graph.facebook.com/*' => Http::sequence()
-                ->push(['error' => 'Server Error'], 500)
+                ->push(['error' => 'Service Unavailable'], 503)
                 ->push(['messages' => [['id' => 'wamid.out.1']]], 200),
         ]);
 
@@ -226,9 +255,9 @@ class ProductionReadinessTest extends TestCase
 
         try {
             $job->handle(app(WhatsAppCloudService::class));
-            $this->fail('Expected RuntimeException on Meta API 500');
+            $this->fail('Expected RuntimeException on Meta API 503');
         } catch (RuntimeException $e) {
-            $this->assertStringContainsString('500', $e->getMessage());
+            $this->assertStringContainsString('503', $e->getMessage());
         }
 
         // Simulate permanent failure logging
@@ -384,6 +413,8 @@ class ProductionReadinessTest extends TestCase
         ]);
 
         $this->actingAs($admin)->post(route('desk.quick-book'), [
+            'booking_source' => 'desk_in_person',
+            'consent_mode' => 'desk_paper',
             'name' => 'Restored Patient',
             'phone' => '905556667788',
             'time_slot_id' => $this->slot->id,

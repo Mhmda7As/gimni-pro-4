@@ -2,6 +2,10 @@
 
 namespace App\Services;
 
+use App\Enums\BookingSource;
+use App\Enums\ConsentChannel;
+use App\Enums\WaNotifyStatus;
+use App\Enums\WhatsAppDeliveryClass;
 use App\Models\Appointment;
 use App\Models\Patient;
 use App\Models\PatientConsent;
@@ -15,6 +19,7 @@ use Carbon\Carbon;
 use DomainException;
 use Illuminate\Database\QueryException;
 use Illuminate\Database\UniqueConstraintViolationException;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 
@@ -99,23 +104,41 @@ class WhatsAppBotEngine
             $patient = Patient::where('phone_number', $cleanPhone)->lockForUpdate()->firstOrFail();
             $session = WhatsappSession::where('phone_number', $cleanPhone)->lockForUpdate()->firstOrFail();
 
-            // Global reset keywords or button
-            $normalizedText = mb_strtolower(trim($inputText));
-            if (in_array($normalizedText, ['0', 'menu', 'القائمة', 'الغاء', 'إلغاء', 'بداية'], true) || $inputId === 'GO_MAIN_MENU') {
+            // Idle session auto-reset
+            $idleMinutes = max(10, (int) config('services.whatsapp.session_idle_minutes', 45));
+            if (
+                $session->current_step !== 'MAIN_MENU'
+                && $session->updated_at !== null
+                && $session->updated_at->lt(now()->subMinutes($idleMinutes))
+            ) {
+                $this->clearNoiseGuard($cleanPhone);
                 $this->sendMainMenu($cleanPhone, $clinicName, $session);
                 return $this->outbox;
             }
 
+            // Global reset keywords or button (always bypass & clear noise silence)
+            $normalizedText = mb_strtolower(trim($inputText));
+            if (in_array($normalizedText, ['0', 'menu', 'القائمة', 'الغاء', 'إلغاء', 'بداية'], true) || $inputId === 'GO_MAIN_MENU') {
+                $this->clearNoiseGuard($cleanPhone);
+                $this->sendMainMenu($cleanPhone, $clinicName, $session);
+                return $this->outbox;
+            }
+
+            // Silence window check for repeated unrecognized noise (interactive taps bypass)
+            if ($this->isSilenced($cleanPhone) && !$this->isInteractiveInput($inputId)) {
+                return [];
+            }
+
             // 4. Route based on current state machine step
             match ($session->current_step) {
-                'MAIN_MENU' => $this->handleMainMenu($cleanPhone, $inputId, $patient, $session, $clinicName),
+                'MAIN_MENU' => $this->handleMainMenu($cleanPhone, $inputId, $inputText, $patient, $session, $clinicName),
                 'KVKK_CONSENT' => $this->handleKvkkConsent($cleanPhone, $inputId, $inputText, $patient, $session, $wamid, $metaTimestamp),
                 'SELECT_SPECIALTY' => $this->handleSpecialtySelection($cleanPhone, $inputId, $patient, $session, $clinicName),
                 'SELECT_PROVIDER' => $this->handleProviderSelection($cleanPhone, $inputId, $session),
                 'SELECT_DATE' => $this->handleDateSelection($cleanPhone, $inputId, $session),
                 'SELECT_PERIOD' => $this->handlePeriodSelection($cleanPhone, $inputId, $session),
                 'SELECT_SLOT' => $this->handleSlotSelection($cleanPhone, $inputId, $patient, $session),
-                'CONFIRM_EXISTING_NAME' => $this->handleExistingNameChoice($cleanPhone, $inputId, $patient, $session),
+                'CONFIRM_EXISTING_NAME' => $this->handleExistingNameChoice($cleanPhone, $inputId, $inputText, $patient, $session),
                 'ENTER_NEW_NAME' => $this->handleNewNameInput($cleanPhone, $inputId, $inputText, $patient, $session),
                 'CONFIRM_BOOKING' => $this->handleBookingConfirmation($cleanPhone, $inputId, $patient, $session, $clinicName),
                 'MY_APPOINTMENTS' => $this->handleCancelAppointmentSelection($cleanPhone, $inputId, $patient, $session, $clinicName),
@@ -126,15 +149,8 @@ class WhatsAppBotEngine
             return $this->outbox;
         });
 
-        // Dispatch queued Meta Cloud API calls strictly outside the DB transaction
-        try {
-            $this->flushOutbox($messagesToSend);
-        } catch (\Throwable $e) {
-            if ($wamid !== null && $wamid !== '') {
-                WhatsappProcessedMessage::where('wamid', $wamid)->delete();
-            }
-            throw $e;
-        }
+        // Dispatch queued Meta Cloud API calls strictly outside the DB transaction (never roll back or delete wamid)
+        $this->flushOutbox($messagesToSend, $wamid);
     }
 
     private function firstOrCreatePatient(string $cleanPhone): Patient
@@ -182,7 +198,7 @@ class WhatsAppBotEngine
         ];
     }
 
-    private function queueButtons(string $to, string $body, array $buttons, ?string $header = null): void
+    private function queueButtons(string $to, string $body, array $buttons, ?string $header = null, ?int $appointmentId = null, ?string $notifyType = null): void
     {
         $this->outbox[] = [
             'type' => 'buttons',
@@ -190,6 +206,8 @@ class WhatsAppBotEngine
             'body' => $body,
             'buttons' => $buttons,
             'header' => $header,
+            'appointment_id' => $appointmentId,
+            'notify_type' => $notifyType,
         ];
     }
 
@@ -205,14 +223,32 @@ class WhatsAppBotEngine
         ];
     }
 
-    private function flushOutbox(array $messages): void
+    private function flushOutbox(array $messages, ?string $wamid = null): void
     {
-        foreach ($messages as $msg) {
-            match ($msg['type']) {
-                'text' => $this->whatsapp->sendText($msg['to'], $msg['body']),
-                'buttons' => $this->whatsapp->sendButtons($msg['to'], $msg['body'], $msg['buttons'], $msg['header']),
-                'list' => $this->whatsapp->sendList($msg['to'], $msg['body'], $msg['buttonText'], $msg['sectionTitle'], $msg['rows']),
-            };
+        foreach ($messages as $idx => $msg) {
+            $sent = false;
+            try {
+                $sent = match ($msg['type']) {
+                    'text' => $this->whatsapp->sendText($msg['to'], $msg['body']),
+                    'buttons' => $this->whatsapp->sendButtons($msg['to'], $msg['body'], $msg['buttons'], $msg['header']),
+                    'list' => $this->whatsapp->sendList($msg['to'], $msg['body'], $msg['buttonText'], $msg['sectionTitle'], $msg['rows']),
+                    default => false,
+                };
+            } catch (\Throwable $e) {
+                $sent = false;
+                Log::warning('WhatsApp outbox message failed after commit.', [
+                    'index' => $idx,
+                    'type' => $msg['type'] ?? 'unknown',
+                    'error' => $e->getMessage(),
+                ]);
+            }
+
+            if (!empty($msg['appointment_id']) && !empty($msg['notify_type'])) {
+                Appointment::where('id', (int) $msg['appointment_id'])->update([
+                    'wa_notify_status' => $sent ? WaNotifyStatus::Sent->value : WaNotifyStatus::Failed->value,
+                    'wa_notify_type' => $msg['notify_type'],
+                ]);
+            }
         }
     }
 
@@ -222,6 +258,8 @@ class WhatsAppBotEngine
             'current_step' => 'MAIN_MENU',
             'payload' => [],
         ]);
+
+        Cache::put('wa_welcomed:' . hash('sha256', $phone), true, now()->addMinutes(45));
 
         $this->queueButtons(
             $phone,
@@ -234,19 +272,29 @@ class WhatsAppBotEngine
         );
     }
 
-    private function handleMainMenu(string $phone, string $inputId, Patient $patient, WhatsappSession $session, string $clinicName): void
+    private function handleMainMenu(string $phone, string $inputId, string $inputText, Patient $patient, WhatsappSession $session, string $clinicName): void
     {
         if ($inputId === 'ACT_BOOK') {
+            $this->clearNoiseGuard($phone);
             $this->promptNameStep($phone, $patient, $session);
             return;
         }
 
         if ($inputId === 'ACT_MY_APTS') {
+            $this->clearNoiseGuard($phone);
             $this->promptMyAppointments($phone, $patient, $session);
             return;
         }
 
-        $this->sendMainMenu($phone, $clinicName, $session);
+        // First greeting sends main menu; repeated unrecognized noise is shielded
+        if (!Cache::has('wa_welcomed:' . hash('sha256', $phone))) {
+            $this->sendMainMenu($phone, $clinicName, $session);
+            return;
+        }
+
+        $this->handleNoiseShield($phone, $inputText, false, function () use ($phone, $clinicName, $session) {
+            $this->sendMainMenu($phone, $clinicName, $session);
+        });
     }
 
     private function promptNameStep(string $phone, Patient $patient, WhatsappSession $session): void
@@ -308,11 +356,13 @@ class WhatsAppBotEngine
         $declaredName = (string) ($payload['patient_name'] ?? '');
         $currentVersion = $this->kvkkPolicy->currentVersion();
 
-        if ($declaredName !== '' && $this->kvkkPolicy->hasActiveConsent($patient, $declaredName, $currentVersion)) {
+        $activeConsent = $declaredName !== '' ? $this->getActiveConsentRecord($patient, $declaredName, $currentVersion) : null;
+        if ($activeConsent !== null) {
             if ($patient->last_registered_name !== $declaredName) {
                 $patient->update(['last_registered_name' => $declaredName]);
             }
 
+            $payload['patient_consent_id'] = $activeConsent->id;
             $session->update(['payload' => $payload]);
             $this->promptSpecialties($phone, $session);
             return;
@@ -365,7 +415,8 @@ class WhatsAppBotEngine
         $currentVersion = $this->kvkkPolicy->currentVersion();
 
         if ($inputId === 'KVKK_YES') {
-            $this->recordPatientConsent(
+            $this->clearNoiseGuard($phone);
+            $consent = $this->recordPatientConsent(
                 $patient,
                 $phone,
                 $declaredName,
@@ -382,11 +433,15 @@ class WhatsAppBotEngine
                 'last_registered_name' => $declaredName,
             ]);
 
+            $payload['patient_consent_id'] = $consent->id;
+            $session->update(['payload' => $payload]);
+
             $this->promptSpecialties($phone, $session);
             return;
         }
 
         if ($inputId === 'KVKK_NO') {
+            $this->clearNoiseGuard($phone);
             $this->recordPatientConsent(
                 $patient,
                 $phone,
@@ -407,7 +462,23 @@ class WhatsAppBotEngine
             return;
         }
 
-        $this->sendKvkkPrompt($phone, $declaredName, $currentVersion);
+        $this->handleNoiseShield($phone, $inputText, false, function () use ($phone, $declaredName, $currentVersion) {
+            $this->sendKvkkPrompt($phone, $declaredName, $currentVersion);
+        });
+    }
+
+    private function getActiveConsentRecord(Patient $patient, string $declaredName, string $version): ?PatientConsent
+    {
+        $latestConsent = PatientConsent::query()
+            ->where('patient_id', $patient->id)
+            ->where('consent_type', 'kvkk')
+            ->where('policy_version', $version)
+            ->where('declared_name', $declaredName)
+            ->orderByDesc('consented_at')
+            ->orderByDesc('id')
+            ->first();
+
+        return ($latestConsent !== null && $latestConsent->status === 'accepted') ? $latestConsent : null;
     }
 
     private function recordPatientConsent(
@@ -420,7 +491,7 @@ class WhatsAppBotEngine
         string $replyAction,
         string $replyTitle,
         ?string $metaTimestamp
-    ): void {
+    ): PatientConsent {
         $cleanWamid = $inboundReplyWamid !== null && trim($inboundReplyWamid) !== ''
             ? mb_substr(trim($inboundReplyWamid), 0, 191)
             : null;
@@ -428,11 +499,14 @@ class WhatsAppBotEngine
             ? mb_substr(trim($replyTitle), 0, 80)
             : null;
 
-        PatientConsent::create([
+        return PatientConsent::create([
             'patient_id' => $patient->id,
             'wa_id' => mb_substr($waId, 0, 32),
             'declared_name' => mb_substr($declaredName, 0, 120),
             'consent_type' => 'kvkk',
+            'consent_channel' => ConsentChannel::WhatsappDigital->value,
+            'recorded_by_user_id' => null,
+            'paper_ref' => null,
             'policy_version' => mb_substr($version, 0, 20),
             'policy_text_hash' => $this->kvkkPolicy->getPolicyHash($version),
             'policy_url' => mb_substr($this->kvkkPolicy->getPolicyUrl($version), 0, 255),
@@ -874,7 +948,7 @@ class WhatsAppBotEngine
         $this->promptBookingSummary($phone, $payload, $session);
     }
 
-    private function handleExistingNameChoice(string $phone, string $inputId, Patient $patient, WhatsappSession $session): void
+    private function handleExistingNameChoice(string $phone, string $inputId, string $inputText, Patient $patient, WhatsappSession $session): void
     {
         $payload = $session->payload ?? [];
         $validExistingName = !empty($patient->last_registered_name)
@@ -882,6 +956,7 @@ class WhatsAppBotEngine
             : null;
 
         if ($inputId === 'NAME_KEEP') {
+            $this->clearNoiseGuard($phone);
             if ($validExistingName === null) {
                 $this->sendNewNamePrompt(
                     $phone,
@@ -898,6 +973,7 @@ class WhatsAppBotEngine
         }
 
         if ($inputId === 'NAME_NEW') {
+            $this->clearNoiseGuard($phone);
             $this->sendNewNamePrompt(
                 $phone,
                 $session,
@@ -907,24 +983,26 @@ class WhatsAppBotEngine
             return;
         }
 
-        if ($validExistingName !== null) {
-            $this->sendExistingNamePrompt($phone, $validExistingName, $session, $payload);
-            return;
-        }
+        $this->handleNoiseShield($phone, $inputText, false, function () use ($phone, $validExistingName, $session, $payload) {
+            if ($validExistingName !== null) {
+                $this->sendExistingNamePrompt($phone, $validExistingName, $session, $payload);
+                return;
+            }
 
-        $this->sendNewNamePrompt(
-            $phone,
-            $session,
-            $payload,
-            "يرجى كتابة الاسم الكامل للمريض كما هو مكتوب في الهوية أو جواز السفر (بالأحرف الإنجليزية أو التركية فقط، مثال: Ahmet Yılmaz):"
-        );
+            $this->sendNewNamePrompt(
+                $phone,
+                $session,
+                $payload,
+                "يرجى كتابة الاسم الكامل للمريض كما هو مكتوب في الهوية أو جواز السفر (بالأحرف الإنجليزية أو التركية فقط، مثال: Ahmet Yılmaz):"
+            );
+        });
     }
 
     private function handleNewNameInput(string $phone, string $inputId, string $inputText, Patient $patient, WhatsappSession $session): void
     {
         $payload = $session->payload ?? [];
 
-        if (preg_match('/^(ACT_|KVKK_|SPEC_|PROV_|DATE_|PERIOD_|SLOT_|NAME_|CONFIRM_|CANCEL_|BACK_|GO_)/', $inputId)) {
+        if ($this->isInteractiveInput($inputId)) {
             $this->sendNewNamePrompt(
                 $phone,
                 $session,
@@ -936,15 +1014,18 @@ class WhatsAppBotEngine
 
         $validName = $this->kvkkPolicy->normalizeAndValidateName($inputText);
         if ($validName === null) {
-            $this->sendNewNamePrompt(
-                $phone,
-                $session,
-                $payload,
-                "يرجى إدخال الاسم الكامل (الاسم والكنية) بالأحرف الإنجليزية أو التركية فقط كما هو في الهوية أو جواز السفر، بدون أحرف عربية أو أرقام أو رموز (مثال: Ahmet Yılmaz):"
-            );
+            $this->handleNoiseShield($phone, $inputText, true, function () use ($phone, $session, $payload) {
+                $this->sendNewNamePrompt(
+                    $phone,
+                    $session,
+                    $payload,
+                    "يرجى إدخال الاسم الكامل (الاسم والكنية) بالأحرف الإنجليزية أو التركية فقط كما هو في الهوية أو جواز السفر، بدون أحرف عربية أو أرقام أو رموز (مثال: Ahmet Yılmaz):"
+                );
+            });
             return;
         }
 
+        $this->clearNoiseGuard($phone);
         $payload['patient_name'] = $validName;
 
         $this->promptKvkkOrSpecialties($phone, $patient, $session, $payload);
@@ -999,9 +1080,18 @@ class WhatsAppBotEngine
 
         $payload = $session->payload ?? [];
         $slotId = (int) ($payload['time_slot_id'] ?? 0);
+        $consentId = isset($payload['patient_consent_id']) ? (int) $payload['patient_consent_id'] : null;
 
         try {
-            $appointment = $this->bookingService->bookSlot($patient->id, $slotId, 'Booked via WhatsApp Bot');
+            $appointment = $this->bookingService->bookSlot(
+                $patient->id,
+                $slotId,
+                'Booked via WhatsApp Bot',
+                null,
+                BookingSource::Whatsapp,
+                false,
+                $consentId
+            );
 
             $session->update([
                 'current_step' => 'MAIN_MENU',
@@ -1017,7 +1107,10 @@ class WhatsAppBotEngine
                 . "يرجى الحضور قبل الموعد بـ 10 دقائق.",
                 [
                     ['id' => 'GO_MAIN_MENU', 'title' => 'القائمة الرئيسية'],
-                ]
+                ],
+                null,
+                $appointment->id,
+                'booking_confirm'
             );
         } catch (DomainException $e) {
             $session->update([
@@ -1167,5 +1260,58 @@ class WhatsAppBotEngine
                 ]
             );
         }
+    }
+
+    private function isInteractiveInput(string $inputId): bool
+    {
+        return preg_match('/^(ACT_|KVKK_|SPEC_|PROV_|DATE_|PERIOD_|SLOT_|NAME_|CONFIRM_|CANCEL_|BACK_|GO_)/', $inputId) === 1;
+    }
+
+    private function isSilenced(string $phone): bool
+    {
+        return Cache::has('wa_noise_silent:' . hash('sha256', $phone));
+    }
+
+    private function clearNoiseGuard(string $phone): void
+    {
+        $phoneHash = hash('sha256', $phone);
+        Cache::forget('wa_noise_silent:' . $phoneHash);
+        Cache::forget('wa_noise_count:' . $phoneHash);
+        Cache::forget('wa_name_hint_count:' . $phoneHash);
+    }
+
+    private function handleNoiseShield(string $phone, string $inputText, bool $isEnterNewName, callable $normalPrompt): void
+    {
+        $phoneHash = hash('sha256', $phone);
+
+        if ($isEnterNewName) {
+            $hintKey = 'wa_name_hint_count:' . $phoneHash;
+            $hits = (int) Cache::get($hintKey, 0) + 1;
+            Cache::put($hintKey, $hits, now()->addSeconds(60));
+
+            if ($hits <= 3) {
+                $normalPrompt();
+                return;
+            }
+
+            Cache::put('wa_noise_silent:' . $phoneHash, true, now()->addMinutes(3));
+            return;
+        }
+
+        $countKey = 'wa_noise_count:' . $phoneHash;
+        $hits = (int) Cache::get($countKey, 0) + 1;
+        Cache::put($countKey, $hits, now()->addSeconds(60));
+
+        if ($hits === 1) {
+            $normalPrompt();
+            return;
+        }
+
+        if ($hits <= 3) {
+            $this->queueText($phone, 'يرجى استخدام الأزرار أعلاه أو إرسال 0 للعودة إلى القائمة الرئيسية.');
+            return;
+        }
+
+        Cache::put('wa_noise_silent:' . $phoneHash, true, now()->addMinutes(3));
     }
 }
